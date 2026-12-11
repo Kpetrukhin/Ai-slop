@@ -1,0 +1,547 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using UnityEngine;
+
+namespace GameAI.Scene25D
+{
+    public static class AssetCategory
+    {
+        public const string Floor = "floor";
+        public const string Wall = "wall";
+        public const string Prop = "prop";
+
+        public static string Normalize(string rawCategory)
+        {
+            if (string.IsNullOrWhiteSpace(rawCategory)) return Prop;
+
+            return rawCategory.Trim().ToLowerInvariant() switch
+            {
+                Floor => Floor,
+                Wall => Wall,
+                _ => Prop
+            };
+        }
+    }
+
+    [Serializable]
+    public class AssetCatalogEntry
+    {
+        public string assetId;
+        public string category = AssetCategory.Prop; // "floor", "wall", "prop"
+        public List<string> tags = new List<string>();
+        public float defaultScale = 1.5f;
+        public string filePath;
+    }
+
+    [Serializable]
+    public class AssetCatalogDatabase
+    {
+        public List<AssetCatalogEntry> assets = new List<AssetCatalogEntry>();
+    }
+
+    /// <summary>
+    /// Управляет каталогом базовых и сгенерированных 2D-ассетов (assets_catalog.json),
+    /// кэширует загруженные Texture2D/Sprite и формирует компактную сводку для промпта Qwen 2.5 3B.
+    /// </summary>
+    public class AssetCatalogManager : MonoBehaviour
+    {
+        [Header("Catalog Storage")]
+        [SerializeField] private string catalogFileName = "assets_catalog.json";
+        [SerializeField] private string generatedSpritesFolder = "GeneratedAssets";
+
+        [Header("Base Assets Seed (Optional)")]
+        [Tooltip("Базовые ассеты из Инспектора, добавляются при первом запуске если отсутствуют в JSON.")]
+        [SerializeField] private List<AssetCatalogEntry> initialBaseAssets = new List<AssetCatalogEntry>();
+
+        [Header("Sprite Import Defaults")]
+        [SerializeField] private float spritePixelsPerUnit = 100f;
+        [SerializeField] private FilterMode textureFilterMode = FilterMode.Bilinear;
+
+        [Header("Chroma Key Defaults")]
+        [SerializeField] private bool applyChromaKeyOnLoad = false;
+        [SerializeField, Range(0.01f, 0.5f)] private float chromaKeyTolerance = 0.12f;
+        [SerializeField, Range(0.005f, 0.25f)] private float chromaKeyEdgeSoftness = 0.06f;
+
+        private readonly Dictionary<string, AssetCatalogEntry> _entriesById =
+            new Dictionary<string, AssetCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly Dictionary<string, Texture2D> _textureCache =
+            new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly Dictionary<string, Sprite> _spriteCache =
+            new Dictionary<string, Sprite>(StringComparer.OrdinalIgnoreCase);
+
+        private AssetCatalogDatabase _database = new AssetCatalogDatabase();
+
+        public string CatalogFilePath => Path.Combine(Application.persistentDataPath, catalogFileName);
+        public string GeneratedSpritesDirectory => Path.Combine(Application.persistentDataPath, generatedSpritesFolder);
+
+        private void Awake()
+        {
+            LoadCatalog();
+        }
+
+        private void OnDestroy()
+        {
+            ClearRuntimeCaches();
+        }
+
+        /// <summary>
+        /// Загружает assets_catalog.json из persistentDataPath (или копирует seed из StreamingAssets),
+        /// объединяет с initialBaseAssets и перестраивает индекс быстрого поиска.
+        /// </summary>
+        public void LoadCatalog()
+        {
+            _database = new AssetCatalogDatabase();
+
+            if (File.Exists(CatalogFilePath))
+            {
+                TryReadDatabaseFromFile(CatalogFilePath, out _database);
+            }
+            else
+            {
+                string streamingCatalogPath = Path.Combine(Application.streamingAssetsPath, catalogFileName);
+                if (File.Exists(streamingCatalogPath))
+                {
+                    TryReadDatabaseFromFile(streamingCatalogPath, out _database);
+                }
+            }
+
+            if (_database == null) _database = new AssetCatalogDatabase();
+            if (_database.assets == null) _database.assets = new List<AssetCatalogEntry>();
+
+            RebuildIndex();
+
+            bool modified = false;
+            if (initialBaseAssets != null)
+            {
+                for (int i = 0; i < initialBaseAssets.Count; i++)
+                {
+                    AssetCatalogEntry baseEntry = initialBaseAssets[i];
+                    if (baseEntry == null || string.IsNullOrWhiteSpace(baseEntry.assetId)) continue;
+
+                    if (!_entriesById.ContainsKey(baseEntry.assetId))
+                    {
+                        RegisterAssetInternal(CloneEntry(baseEntry));
+                        modified = true;
+                    }
+                }
+            }
+
+            if (modified || !File.Exists(CatalogFilePath))
+            {
+                SaveCatalog();
+            }
+        }
+
+        /// <summary>
+        /// Сохраняет актуальный каталог в assets_catalog.json.
+        /// </summary>
+        public void SaveCatalog()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(CatalogFilePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                string json = JsonUtility.ToJson(_database, true);
+                File.WriteAllText(CatalogFilePath, json, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[AssetCatalogManager] Ошибка сохранения {catalogFileName}: {ex.Message}");
+            }
+        }
+
+        public bool HasAsset(string assetId)
+        {
+            return !string.IsNullOrWhiteSpace(assetId) && _entriesById.ContainsKey(assetId.Trim());
+        }
+
+        public bool TryGetAsset(string assetId, out AssetCatalogEntry entry)
+        {
+            if (string.IsNullOrWhiteSpace(assetId))
+            {
+                entry = null;
+                return false;
+            }
+            return _entriesById.TryGetValue(assetId.Trim(), out entry);
+        }
+
+        /// <summary>
+        /// Регистрирует новый ассет или обновляет существующий, сбрасывая устаревший кэш и сохраняя JSON.
+        /// </summary>
+        public void RegisterOrUpdateAsset(AssetCatalogEntry entry, bool saveImmediately = true)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.assetId)) return;
+
+            RegisterAssetInternal(entry);
+            InvalidateAssetCache(entry.assetId);
+
+            if (saveImmediately)
+            {
+                SaveCatalog();
+            }
+        }
+
+        /// <summary>
+        /// Сохраняет PNG-байты сгенерированного изображения на диск, регистрирует запись в каталоге
+        /// и сразу помещает готовую Texture2D в кэш.
+        /// </summary>
+        public AssetCatalogEntry SaveGeneratedAssetAndRegister(
+            string assetId,
+            string category,
+            List<string> tags,
+            float defaultScale,
+            Texture2D processedTexture)
+        {
+            if (string.IsNullOrWhiteSpace(assetId) || processedTexture == null) return null;
+
+            string safeId = SanitizeFileName(assetId.Trim());
+            string normalizedCategory = AssetCategory.Normalize(category);
+
+            if (!Directory.Exists(GeneratedSpritesDirectory))
+            {
+                Directory.CreateDirectory(GeneratedSpritesDirectory);
+            }
+
+            string relativePath = Path.Combine(generatedSpritesFolder, safeId + ".png");
+            string fullPath = Path.Combine(Application.persistentDataPath, relativePath);
+
+            byte[] pngBytes = processedTexture.EncodeToPNG();
+            File.WriteAllBytes(fullPath, pngBytes);
+
+            ConfigureTextureSettings(processedTexture, normalizedCategory);
+
+            AssetCatalogEntry entry = new AssetCatalogEntry
+            {
+                assetId = assetId.Trim(),
+                category = normalizedCategory,
+                tags = tags != null ? new List<string>(tags) : new List<string>(),
+                defaultScale = defaultScale > 0f ? defaultScale : GetFallbackScale(normalizedCategory),
+                filePath = relativePath.Replace('\\', '/')
+            };
+
+            RegisterOrUpdateAsset(entry, saveImmediately: true);
+            _textureCache[entry.assetId] = processedTexture;
+
+            return entry;
+        }
+
+        /// <summary>
+        /// Формирует компактный список доступных assetId и их тегов для промпта Qwen 2.5 3B.
+        /// </summary>
+        public string GetCatalogSummaryForPrompt()
+        {
+            if (_database == null || _database.assets == null || _database.assets.Count == 0)
+            {
+                return "[AVAILABLE_ASSETS]: (empty)";
+            }
+
+            StringBuilder floors = new StringBuilder(128);
+            StringBuilder walls = new StringBuilder(128);
+            StringBuilder props = new StringBuilder(256);
+
+            for (int i = 0; i < _database.assets.Count; i++)
+            {
+                AssetCatalogEntry entry = _database.assets[i];
+                if (entry == null || string.IsNullOrWhiteSpace(entry.assetId)) continue;
+
+                string tagStr = (entry.tags != null && entry.tags.Count > 0)
+                    ? string.Join(", ", entry.tags)
+                    : "generic";
+
+                string line = $"- {entry.assetId} [{tagStr}]";
+                string cat = AssetCategory.Normalize(entry.category);
+
+                switch (cat)
+                {
+                    case AssetCategory.Floor:
+                        floors.AppendLine(line);
+                        break;
+                    case AssetCategory.Wall:
+                        walls.AppendLine(line);
+                        break;
+                    default:
+                        props.AppendLine(line);
+                        break;
+                }
+            }
+
+            StringBuilder sb = new StringBuilder(512);
+            sb.AppendLine("[AVAILABLE_ASSETS]");
+            if (floors.Length > 0)
+            {
+                sb.AppendLine("floor:");
+                sb.Append(floors);
+            }
+            if (walls.Length > 0)
+            {
+                sb.AppendLine("wall:");
+                sb.Append(walls);
+            }
+            if (props.Length > 0)
+            {
+                sb.AppendLine("prop:");
+                sb.Append(props);
+            }
+
+            return sb.ToString().TrimEnd();
+        }
+
+        /// <summary>
+        /// Загружает Texture2D по assetId с диска (с использованием кэша).
+        /// </summary>
+        public Texture2D GetOrLoadTexture(string assetId)
+        {
+            if (!TryGetAsset(assetId, out AssetCatalogEntry entry))
+            {
+                return null;
+            }
+
+            if (_textureCache.TryGetValue(entry.assetId, out Texture2D cached) && cached != null)
+            {
+                return cached;
+            }
+
+            string resolvedPath = ResolveAssetFilePath(entry.filePath);
+            if (string.IsNullOrEmpty(resolvedPath) || !File.Exists(resolvedPath))
+            {
+                Debug.LogWarning($"[AssetCatalogManager] Файл спрайта не найден для '{entry.assetId}': {entry.filePath}");
+                return null;
+            }
+
+            byte[] bytes = File.ReadAllBytes(resolvedPath);
+            Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: true)
+            {
+                name = entry.assetId
+            };
+
+            if (!tex.LoadImage(bytes, markNonReadable: false))
+            {
+                Destroy(tex);
+                Debug.LogWarning($"[AssetCatalogManager] Не удалось декодировать PNG для '{entry.assetId}'");
+                return null;
+            }
+
+            string normalizedCategory = AssetCategory.Normalize(entry.category);
+            if (applyChromaKeyOnLoad && ChromaKeyProcessor.ShouldApplyChromaKey(normalizedCategory))
+            {
+                Texture2D cleaned = ChromaKeyProcessor.RemoveSolidBackground(tex, chromaKeyTolerance, chromaKeyEdgeSoftness);
+                if (cleaned != tex)
+                {
+                    Destroy(tex);
+                    tex = cleaned;
+                }
+            }
+
+            ConfigureTextureSettings(tex, normalizedCategory);
+            _textureCache[entry.assetId] = tex;
+            return tex;
+        }
+
+        /// <summary>
+        /// Возвращает готовый Sprite (с pivot внизу по центру для 2.5D-расстановки на полу) из кэша или с диска.
+        /// </summary>
+        public Sprite GetOrLoadSprite(string assetId)
+        {
+            if (!TryGetAsset(assetId, out AssetCatalogEntry entry))
+            {
+                return null;
+            }
+
+            if (_spriteCache.TryGetValue(entry.assetId, out Sprite cachedSprite) && cachedSprite != null)
+            {
+                return cachedSprite;
+            }
+
+            Texture2D tex = GetOrLoadTexture(entry.assetId);
+            if (tex == null) return null;
+
+            Sprite sprite = Sprite.Create(
+                tex,
+                new Rect(0f, 0f, tex.width, tex.height),
+                new Vector2(0.5f, 0f),
+                spritePixelsPerUnit,
+                0,
+                SpriteMeshType.FullRect
+            );
+            sprite.name = entry.assetId;
+
+            _spriteCache[entry.assetId] = sprite;
+            return sprite;
+        }
+
+        public static float GetFallbackScale(string category)
+        {
+            return AssetCategory.Normalize(category) switch
+            {
+                AssetCategory.Floor => 3f,
+                AssetCategory.Wall => 5f,
+                _ => 1.5f
+            };
+        }
+
+        public string ResolveAssetFilePath(string rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return string.Empty;
+
+            string trimmed = rawPath.Trim();
+            if (Path.IsPathRooted(trimmed) && File.Exists(trimmed))
+            {
+                return trimmed;
+            }
+
+            string persistentCandidate = Path.Combine(Application.persistentDataPath, trimmed);
+            if (File.Exists(persistentCandidate)) return persistentCandidate;
+
+            string streamingCandidate = Path.Combine(Application.streamingAssetsPath, trimmed);
+            if (File.Exists(streamingCandidate)) return streamingCandidate;
+
+            string assetsCandidate = Path.Combine(Application.dataPath, trimmed);
+            if (File.Exists(assetsCandidate)) return assetsCandidate;
+
+            return persistentCandidate;
+        }
+
+        private void RegisterAssetInternal(AssetCatalogEntry entry)
+        {
+            string key = entry.assetId.Trim();
+            entry.assetId = key;
+            entry.category = AssetCategory.Normalize(entry.category);
+            if (entry.defaultScale <= 0f)
+            {
+                entry.defaultScale = GetFallbackScale(entry.category);
+            }
+            if (entry.tags == null)
+            {
+                entry.tags = new List<string>();
+            }
+
+            if (_entriesById.TryGetValue(key, out AssetCatalogEntry existing))
+            {
+                existing.category = entry.category;
+                existing.defaultScale = entry.defaultScale;
+                existing.filePath = entry.filePath;
+                existing.tags = new List<string>(entry.tags);
+            }
+            else
+            {
+                _database.assets.Add(entry);
+                _entriesById[key] = entry;
+            }
+        }
+
+        private void RebuildIndex()
+        {
+            _entriesById.Clear();
+            if (_database?.assets == null) return;
+
+            for (int i = _database.assets.Count - 1; i >= 0; i--)
+            {
+                AssetCatalogEntry entry = _database.assets[i];
+                if (entry == null || string.IsNullOrWhiteSpace(entry.assetId))
+                {
+                    _database.assets.RemoveAt(i);
+                    continue;
+                }
+
+                entry.assetId = entry.assetId.Trim();
+                entry.category = AssetCategory.Normalize(entry.category);
+                if (entry.defaultScale <= 0f)
+                {
+                    entry.defaultScale = GetFallbackScale(entry.category);
+                }
+                _entriesById[entry.assetId] = entry;
+            }
+        }
+
+        private void ConfigureTextureSettings(Texture2D tex, string normalizedCategory)
+        {
+            if (tex == null) return;
+            tex.filterMode = textureFilterMode;
+            tex.wrapMode = normalizedCategory == AssetCategory.Floor
+                ? TextureWrapMode.Repeat
+                : TextureWrapMode.Clamp;
+        }
+
+        private void InvalidateAssetCache(string assetId)
+        {
+            if (string.IsNullOrWhiteSpace(assetId)) return;
+
+            if (_spriteCache.TryGetValue(assetId, out Sprite oldSprite))
+            {
+                if (oldSprite != null) Destroy(oldSprite);
+                _spriteCache.Remove(assetId);
+            }
+
+            if (_textureCache.TryGetValue(assetId, out Texture2D oldTex))
+            {
+                if (oldTex != null) Destroy(oldTex);
+                _textureCache.Remove(assetId);
+            }
+        }
+
+        private void ClearRuntimeCaches()
+        {
+            foreach (Sprite sprite in _spriteCache.Values)
+            {
+                if (sprite != null) Destroy(sprite);
+            }
+            _spriteCache.Clear();
+
+            foreach (Texture2D tex in _textureCache.Values)
+            {
+                if (tex != null) Destroy(tex);
+            }
+            _textureCache.Clear();
+        }
+
+        private static bool TryReadDatabaseFromFile(string path, out AssetCatalogDatabase db)
+        {
+            db = null;
+            try
+            {
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(json)) return false;
+                db = JsonUtility.FromJson<AssetCatalogDatabase>(json);
+                return db != null;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AssetCatalogManager] Не удалось прочитать каталог '{path}': {ex.Message}");
+                return false;
+            }
+        }
+
+        private static AssetCatalogEntry CloneEntry(AssetCatalogEntry src)
+        {
+            return new AssetCatalogEntry
+            {
+                assetId = src.assetId,
+                category = AssetCategory.Normalize(src.category),
+                tags = src.tags != null ? new List<string>(src.tags) : new List<string>(),
+                defaultScale = src.defaultScale,
+                filePath = src.filePath
+            };
+        }
+
+        private static string SanitizeFileName(string rawName)
+        {
+            char[] invalid = Path.GetInvalidFileNameChars();
+            StringBuilder sb = new StringBuilder(rawName.Length);
+            for (int i = 0; i < rawName.Length; i++)
+            {
+                char c = rawName[i];
+                bool isInvalid = Array.IndexOf(invalid, c) >= 0 || char.IsWhiteSpace(c);
+                sb.Append(isInvalid ? '_' : c);
+            }
+            return sb.ToString();
+        }
+    }
+}
