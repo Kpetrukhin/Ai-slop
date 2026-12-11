@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,25 +20,36 @@ namespace GameAI.Gameplay
         [Header("Optional Integrations")]
         [SerializeField] private SmoothCamera25D smoothCamera;
         [SerializeField] private StoryPresetManager storyPresetManager;
+        [Tooltip("Сюда на следующем шаге повесим ProceduralPoseController для 2.5D-манекена.")]
+        [SerializeField] private MonoBehaviour proceduralPoseController;
+
+        [Header("Camera Zoom Mapping")]
+        [SerializeField] private float cameraBaseOrthoSize = 5f;
 
         [Header("Initial Scene Settings")]
         [TextArea(2, 4)]
         [SerializeField] private string startingSceneContext = "Ты просыпаешься в загородном доме. Снизу зовёт пить чай девушка Аня.";
         [SerializeField] private string startingAction = "Спуститься на кухню и поздороваться.";
-        [SerializeField] private int defaultFallbackTicks = 40; // 4 секунды (10 тиков = 1 сек)
-        [SerializeField] private int minSceneTicks = 20;
-        [SerializeField] private int maxSceneTicks = 100;
+        [SerializeField] private int defaultFallbackTicks = 45; // 4.5 секунды на бит (10 тиков = 1 сек)
+        [SerializeField] private int minBeatTicks = 30;
+        [SerializeField] private int maxBeatTicks = 60;
         [SerializeField] private int maxHistoryEntries = 3;
 
         [Header("Player Inventory (for Reality Check)")]
         [SerializeField] private List<string> playerInventory = new List<string>();
 
-        // Состояние тиков (10 тиков = 1.0 секунда)
+        // Состояние тиков текущего бита (10 тиков = 1.0 секунда)
         private float _tickAccumulator;
         private int _remainingTicks;
+        private int _currentBeatIndex;
         private bool _isScenePlaying;
         private bool _isPausedForCustomInput;
         private bool _isTransitioning;
+
+        // Подготовленный вызов ProceduralPoseController без жёсткой зависимости до создания класса
+        private MethodInfo _poseBeatMethod;
+        private MethodInfo _poseParamsMethod;
+        private bool _poseMethodsResolved;
 
         // Текущая сцена и кэш предгенерации (Lookahead)
         private SceneDirectorResponse _currentScene;
@@ -53,6 +66,7 @@ namespace GameAI.Gameplay
             if (aiDispatcher == null) aiDispatcher = AIAgentDispatcher.Instance;
             if (smoothCamera == null) smoothCamera = FindFirstObjectByType<SmoothCamera25D>();
             if (storyPresetManager == null) storyPresetManager = FindFirstObjectByType<StoryPresetManager>();
+            TryAutoFindProceduralPoseController();
 
             if (choiceCrosshair != null)
             {
@@ -99,7 +113,7 @@ namespace GameAI.Gameplay
                 startingAction
             );
 
-            if (firstScene != null && !string.IsNullOrEmpty(firstScene.dialogueText))
+            if (HasPlayableBeats(firstScene))
             {
                 PlayScene(firstScene);
             }
@@ -117,7 +131,10 @@ namespace GameAI.Gameplay
         {
             if (!_isScenePlaying || _isPausedForCustomInput) return;
 
-            float speed = dialogueBox != null ? dialogueBox.SpeedMultiplier : 1f;
+            float speed = (dialogueBox != null && dialogueBox.gameObject.activeInHierarchy)
+                ? dialogueBox.SpeedMultiplier
+                : 1f;
+
             // 10 тиков в секунду с учётом множителя скорости (1x или 2x)
             _tickAccumulator += Time.unscaledDeltaTime * 10f * speed;
 
@@ -128,7 +145,7 @@ namespace GameAI.Gameplay
 
                 if (_remainingTicks <= 0)
                 {
-                    OnSceneTicksCompleted();
+                    OnBeatTicksCompleted();
                     break;
                 }
             }
@@ -136,55 +153,150 @@ namespace GameAI.Gameplay
 
         public void PlayScene(SceneDirectorResponse scene)
         {
-            if (scene == null) return;
+            if (!HasPlayableBeats(scene)) return;
 
             _currentScene = scene;
+            _currentBeatIndex = 0;
             _isPausedForCustomInput = false;
             _isTransitioning = false;
-            _tickAccumulator = 0f;
-            _remainingTicks = scene.durationTicks > 0
-                ? Mathf.Clamp(scene.durationTicks, minSceneTicks, maxSceneTicks)
-                : defaultFallbackTicks;
-            _isScenePlaying = true;
 
             if (choiceCrosshair != null)
             {
                 choiceCrosshair.HideChoices();
             }
 
-            ApplySceneDirection(scene);
+            PlayBeat(0);
 
-            if (dialogueBox != null)
-            {
-                dialogueBox.ShowDialogue(scene.speakerName, scene.dialogueText);
-            }
-
-            // Запускаем фоновую предгенерацию обеих веток, пока игрок читает текст
+            // Запускаем фоновую предгенерацию обеих веток, пока проигрывается последовательность битов
             StartLookaheadPreGeneration(scene);
         }
 
-        private void ApplySceneDirection(SceneDirectorResponse scene)
+        private void PlayBeat(int beatIndex)
         {
-            if (smoothCamera != null)
+            if (_currentScene == null || _currentScene.beats == null || beatIndex < 0 || beatIndex >= _currentScene.beats.Count)
             {
-                smoothCamera.SetDialogueMode(scene.zoomDialogue);
-                if (scene.cameraShake)
+                _isScenePlaying = false;
+                ShowCurrentChoices();
+                return;
+            }
+
+            SceneBeat beat = _currentScene.beats[beatIndex];
+            _currentBeatIndex = beatIndex;
+            _tickAccumulator = 0f;
+            _remainingTicks = beat.durationTicks > 0
+                ? Mathf.Clamp(beat.durationTicks, minBeatTicks, maxBeatTicks)
+                : defaultFallbackTicks;
+            _isScenePlaying = true;
+
+            ApplyBeatDirection(beat);
+
+            if (dialogueBox != null)
+            {
+                // Передаём только speakerName и dialogueLine; если реплики нет — скрываем плашку для чистого визуального кадра
+                if (string.IsNullOrWhiteSpace(beat.dialogueLine))
                 {
-                    smoothCamera.ShakeCamera();
+                    dialogueBox.HideDialogue();
+                }
+                else
+                {
+                    dialogueBox.ShowDialogue(beat.speakerName, beat.dialogueLine);
                 }
             }
         }
 
-        private void OnSceneTicksCompleted()
+        private void ApplyBeatDirection(SceneBeat beat)
         {
-            _isScenePlaying = false;
+            if (beat == null) return;
 
-            if (dialogueBox != null && dialogueBox.IsTyping)
+            if (smoothCamera != null)
+            {
+                float zoom = beat.cameraZoom > 0.1f ? Mathf.Clamp(beat.cameraZoom, 0.75f, 2.5f) : 1f;
+                if (Mathf.Abs(zoom - 1f) > 0.05f)
+                {
+                    float targetOrthoSize = cameraBaseOrthoSize / zoom;
+                    smoothCamera.SetDialogueMode(true, null, targetOrthoSize);
+                }
+                else
+                {
+                    smoothCamera.SetDialogueMode(false);
+                }
+
+                if (beat.shakeIntensity > 0.15f)
+                {
+                    float intensity = Mathf.Clamp01(beat.shakeIntensity);
+                    float duration = Mathf.Lerp(0.18f, 0.55f, intensity);
+                    float magnitude = Mathf.Lerp(0.06f, 0.32f, intensity);
+                    smoothCamera.ShakeCamera(duration, magnitude);
+                }
+            }
+
+            DispatchPoseToController(beat);
+        }
+
+        private void TryAutoFindProceduralPoseController()
+        {
+            if (proceduralPoseController != null) return;
+
+            MonoBehaviour[] allBehaviours = FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None);
+            for (int i = 0; i < allBehaviours.Length; i++)
+            {
+                MonoBehaviour mb = allBehaviours[i];
+                if (mb != null && mb.GetType().Name == "ProceduralPoseController")
+                {
+                    proceduralPoseController = mb;
+                    break;
+                }
+            }
+        }
+
+        private void DispatchPoseToController(SceneBeat beat)
+        {
+            if (proceduralPoseController == null || beat == null) return;
+
+            if (!_poseMethodsResolved)
+            {
+                _poseMethodsResolved = true;
+                Type ctrlType = proceduralPoseController.GetType();
+                _poseBeatMethod = ctrlType.GetMethod("ApplyBeatPose", new[] { typeof(SceneBeat) })
+                               ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(SceneBeat) });
+                _poseParamsMethod = ctrlType.GetMethod("ApplyBeatPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) })
+                                 ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) });
+            }
+
+            if (_poseBeatMethod != null)
+            {
+                _poseBeatMethod.Invoke(proceduralPoseController, new object[] { beat });
+            }
+            else if (_poseParamsMethod != null)
+            {
+                _poseParamsMethod.Invoke(proceduralPoseController, new object[]
+                {
+                    beat.headTilt,
+                    beat.bodyLean,
+                    beat.shakeIntensity,
+                    beat.handPose ?? "idle",
+                    beat.emotion ?? "neutral"
+                });
+            }
+        }
+
+        private void OnBeatTicksCompleted()
+        {
+            if (dialogueBox != null && dialogueBox.gameObject.activeInHierarchy && dialogueBox.IsTyping)
             {
                 dialogueBox.SkipToFullText();
             }
 
-            ShowCurrentChoices();
+            int nextIndex = _currentBeatIndex + 1;
+            if (_currentScene != null && _currentScene.beats != null && nextIndex < _currentScene.beats.Count)
+            {
+                PlayBeat(nextIndex);
+            }
+            else
+            {
+                _isScenePlaying = false;
+                ShowCurrentChoices();
+            }
         }
 
         private void ShowCurrentChoices()
@@ -193,6 +305,25 @@ namespace GameAI.Gameplay
             {
                 choiceCrosshair.ShowChoices(_currentScene.choiceLeft, _currentScene.choiceRight);
             }
+        }
+
+        private static bool HasPlayableBeats(SceneDirectorResponse scene)
+        {
+            if (scene == null || scene.beats == null || scene.beats.Count == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < scene.beats.Count; i++)
+            {
+                SceneBeat b = scene.beats[i];
+                if (b != null && (!string.IsNullOrWhiteSpace(b.actionDescription) || !string.IsNullOrWhiteSpace(b.dialogueLine)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private void AppendHistory(SceneDirectorResponse completedScene, string chosenAction)
@@ -238,7 +369,7 @@ namespace GameAI.Gameplay
             }
 
             int windowLimit = Mathf.Clamp(maxHistoryEntries, 2, 3);
-            bool hasActiveScene = activeScene != null && !string.IsNullOrWhiteSpace(activeScene.dialogueText);
+            bool hasActiveScene = HasPlayableBeats(activeScene);
             int maxPastEvents = hasActiveScene ? Mathf.Max(1, windowLimit - 1) : windowLimit;
 
             string[] pastEvents = _storyHistory.ToArray();
@@ -269,14 +400,35 @@ namespace GameAI.Gameplay
 
         private static string FormatSceneSummary(SceneDirectorResponse scene)
         {
-            if (scene == null || string.IsNullOrWhiteSpace(scene.dialogueText))
+            if (!HasPlayableBeats(scene))
             {
                 return string.Empty;
             }
 
-            string speaker = string.IsNullOrWhiteSpace(scene.speakerName) ? "Сцена" : scene.speakerName.Trim();
-            string briefText = CompressToSentences(scene.dialogueText, 2, 160);
-            return $"{speaker}: {briefText}";
+            StringBuilder sb = new StringBuilder(220);
+            for (int i = 0; i < scene.beats.Count; i++)
+            {
+                SceneBeat beat = scene.beats[i];
+                if (beat == null) continue;
+
+                bool hasAction = !string.IsNullOrWhiteSpace(beat.actionDescription);
+                bool hasLine = !string.IsNullOrWhiteSpace(beat.dialogueLine);
+                if (!hasAction && !hasLine) continue;
+
+                if (sb.Length > 0) sb.Append(" ");
+
+                if (hasLine)
+                {
+                    string speaker = string.IsNullOrWhiteSpace(beat.speakerName) ? "Персонаж" : beat.speakerName.Trim();
+                    sb.Append(speaker).Append(": «").Append(beat.dialogueLine.Trim()).Append("»");
+                }
+                else
+                {
+                    sb.Append(beat.actionDescription.Trim());
+                }
+            }
+
+            return CompressToSentences(sb.ToString(), 3, 200);
         }
 
         private static string CompressToSentences(string rawText, int maxSentences, int maxChars)
@@ -295,7 +447,6 @@ namespace GameAI.Gameplay
                 normalized = normalized.Replace("  ", " ");
             }
 
-            // Оставляем не более 1–2 предложений
             int sentenceCount = 0;
             int cutIndex = normalized.Length;
 
@@ -304,7 +455,6 @@ namespace GameAI.Gameplay
                 char c = normalized[i];
                 if (c == '.' || c == '!' || c == '?' || c == '…')
                 {
-                    // Пропускаем подряд идущие знаки (например, "..." или "?!")
                     while (i + 1 < normalized.Length &&
                            (normalized[i + 1] == '.' || normalized[i + 1] == '!' || normalized[i + 1] == '?' || normalized[i + 1] == '…'))
                     {
@@ -414,11 +564,10 @@ namespace GameAI.Gameplay
         {
             _isTransitioning = true;
 
-            // Отменяем запуск невыбранной фоновой ветки, но если выбранная ветка уже в работе — дожидаемся её
             CancelLookahead();
 
             // 1. Если Lookahead уже успел завершить эту ветку — фиксируем выбор и запускаем мгновенно
-            if (preGeneratedBranch != null && !string.IsNullOrEmpty(preGeneratedBranch.dialogueText))
+            if (HasPlayableBeats(preGeneratedBranch))
             {
                 RecordStepHistory(chosenActionText);
                 PlayScene(preGeneratedBranch);
@@ -432,7 +581,7 @@ namespace GameAI.Gameplay
             if (inFlightBranchTask != null)
             {
                 SceneDirectorResponse awaitedBranch = await inFlightBranchTask;
-                if (awaitedBranch != null && !string.IsNullOrEmpty(awaitedBranch.dialogueText))
+                if (HasPlayableBeats(awaitedBranch))
                 {
                     RecordStepHistory(chosenActionText);
                     PlayScene(awaitedBranch);
@@ -440,13 +589,13 @@ namespace GameAI.Gameplay
                 }
             }
 
-            // 3. Если генерация выбранной ветки ещё не начиналась — запрашиваем напрямую без дублирования chosenActionText в контексте
+            // 3. Если генерация выбранной ветки ещё не начиналась — запрашиваем напрямую
             SceneDirectorResponse nextScene = await aiDispatcher.RequestNarrativeAndScene(
                 BuildStoryContext(_currentScene),
                 chosenActionText
             );
 
-            if (nextScene != null && !string.IsNullOrEmpty(nextScene.dialogueText))
+            if (HasPlayableBeats(nextScene))
             {
                 RecordStepHistory(chosenActionText);
                 PlayScene(nextScene);
@@ -536,7 +685,7 @@ namespace GameAI.Gameplay
 
             _isPausedForCustomInput = false;
 
-            if (customBranch != null && !string.IsNullOrEmpty(customBranch.dialogueText))
+            if (HasPlayableBeats(customBranch))
             {
                 RecordStepHistory(rawPlayerAction);
                 PlayScene(customBranch);

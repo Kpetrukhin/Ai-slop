@@ -11,32 +11,111 @@ namespace GameAI.Core
     }
 
     [Serializable]
+    public class SceneBeat
+    {
+        // Скрытое режиссёрское описание действия в кадре (не выводится в UI игроку)
+        public string actionDescription;
+
+        // Имя говорящего (например "Аня") или пусто, если кадр без слов
+        public string speakerName;
+
+        // Только прямая речь персонажа для вывода в DialogueBoxUI (пусто, если кадр без слов)
+        public string dialogueLine;
+
+        // Эмоция: neutral, angry, sad, scared, happy
+        public string emotion;
+
+        // Длительность бита (40–50 тиков при 10 тиках/сек)
+        public int durationTicks;
+
+        // Позы манекена и управление камерой (проставляются Агентом 2 — Постановщиком визуала)
+        public float headTilt;
+        public float bodyLean;
+        public float shakeIntensity;
+        public string handPose; // idle, pointing, defensive, crossed, reaching, head_hold
+        public float cameraZoom; // 0.8–2.2 (1.0 = общий план, 1.4 = средний, 1.8 = крупный)
+
+        // Теги для будущего генератора кадров (3 коротких тега на английском)
+        public string[] artTags;
+    }
+
+    [Serializable]
     public class SceneDirectorResponse
     {
-        public int durationTicks;
-        public string dialogueText;
-        public string speakerName;
-        public string emotion; // neutral, angry, sad, scared, happy
+        // Последовательность из 3–4 битов (чередование действий и реплик персонажей)
+        public List<SceneBeat> beats = new List<SceneBeat>();
 
-        // Модификаторы костей и анимаций
-        public float headTilt;
-        public bool isShaking;
-        public bool showMuteSign;
-
-        // Теги для генерации/поиска 3 кадров (ИИ №3 Художник)
-        public string[] artTags;
-
-        // Команды камеры
-        public bool zoomDialogue;
-        public bool cameraShake;
-
-        // Триггеры мира
-        public bool worldShiftApocalypse;
-        public bool glitchBreak;
-
-        // 2 базовых выбора для крестовины (Влево / Вправо) с тональностью
+        // 2 базовых выбора игрока от 1-го лица для крестовины (Влево / Вправо)
         public ChoiceOption choiceLeft;
         public ChoiceOption choiceRight;
+
+        // Свойства совместимости (игнорируются JsonUtility, сохраняют работоспособность вспомогательных скриптов вроде AITestRunner)
+        public string dialogueText
+        {
+            get
+            {
+                SceneBeat beat = GetPrimaryBeatForSummary();
+                if (beat == null) return string.Empty;
+                return !string.IsNullOrWhiteSpace(beat.dialogueLine) ? beat.dialogueLine : beat.actionDescription;
+            }
+        }
+
+        public string speakerName => GetPrimaryBeatForSummary()?.speakerName ?? string.Empty;
+        public string emotion => GetPrimaryBeatForSummary()?.emotion ?? "neutral";
+        public string[] artTags => GetPrimaryBeatForSummary()?.artTags;
+
+        private SceneBeat GetPrimaryBeatForSummary()
+        {
+            if (beats == null || beats.Count == 0) return null;
+
+            for (int i = 0; i < beats.Count; i++)
+            {
+                if (beats[i] != null && !string.IsNullOrWhiteSpace(beats[i].dialogueLine))
+                {
+                    return beats[i];
+                }
+            }
+
+            return beats[0];
+        }
+    }
+
+    // Промежуточная модель ответа Агента 1 (writerAgent — Сценарист)
+    [Serializable]
+    public class WriterBeat
+    {
+        public string actionDescription;
+        public string speakerName;
+        public string dialogueLine;
+        public string emotion;
+        public int durationTicks;
+    }
+
+    [Serializable]
+    public class WriterResponse
+    {
+        public List<WriterBeat> beats = new List<WriterBeat>();
+        public ChoiceOption choiceLeft;
+        public ChoiceOption choiceRight;
+    }
+
+    // Промежуточная модель ответа Агента 2 (directorAgent — Постановщик визуала)
+    [Serializable]
+    public class DirectorBeatCommand
+    {
+        public int beatIndex;
+        public float headTilt;
+        public float bodyLean;
+        public float shakeIntensity;
+        public string handPose;
+        public float cameraZoom;
+        public string[] artTags;
+    }
+
+    [Serializable]
+    public class DirectorVisualResponse
+    {
+        public List<DirectorBeatCommand> beatDirections = new List<DirectorBeatCommand>();
     }
 
     [Serializable]
@@ -49,31 +128,52 @@ namespace GameAI.Core
 
     public static class AIGrammars
     {
-        public const string SceneDirectorGbnf = @"
-root ::= ""{"" ws 
-  ""\""dialogueText\"":"" ws string "","" ws
-  ""\""speakerName\"":"" ws string "","" ws
-  ""\""emotion\"":"" ws string "","" ws
-  ""\""headTilt\"":"" ws number "","" ws
-  ""\""isShaking\"":"" ws boolean "","" ws
-  ""\""showMuteSign\"":"" ws boolean "","" ws
-  ""\""artTags\"":"" ws stringlist "","" ws
-  ""\""zoomDialogue\"":"" ws boolean "","" ws
-  ""\""cameraShake\"":"" ws boolean "","" ws
-  ""\""worldShiftApocalypse\"":"" ws boolean "","" ws
-  ""\""glitchBreak\"":"" ws boolean "","" ws
+        public const string WriterGbnf = @"
+root ::= ""{"" ws
+  ""\""beats\"":"" ws beatlist "","" ws
   ""\""choiceLeft\"":"" ws choiceobj "","" ws
-  ""\""choiceRight\"":"" ws choiceobj "","" ws
+  ""\""choiceRight\"":"" ws choiceobj ws
+""}""
+
+beatlist ::= ""["" ws writerbeat "","" ws writerbeat "","" ws writerbeat ("","" ws writerbeat)? ws ""]""
+
+writerbeat ::= ""{"" ws
+  ""\""actionDescription\"":"" ws string "","" ws
+  ""\""speakerName\"":"" ws string "","" ws
+  ""\""dialogueLine\"":"" ws string "","" ws
+  ""\""emotion\"":"" ws emotionenum "","" ws
   ""\""durationTicks\"":"" ws integer ws
 ""}""
 
 choiceobj ::= ""{"" ws ""\""text\"":"" ws string "","" ws ""\""tone\"":"" ws toneenum ws ""}""
+emotionenum ::= ""\""neutral\"""" | ""\""angry\"""" | ""\""sad\"""" | ""\""scared\"""" | ""\""happy\""""
 toneenum ::= ""\""aggressive\"""" | ""\""kind\"""" | ""\""neutral\""""
 string ::= ""\"""" ([^""\\\x7F\x00-\x1F] | ""\\"" ([""\\/bfnrt] | ""u"" [0-9a-fA-F]{4}))* ""\""""
 integer ::= [0-9]+
+ws ::= [ \t\n\r]*";
+
+        public const string DirectorVisualGbnf = @"
+root ::= ""{"" ws
+  ""\""beatDirections\"":"" ws directionlist ws
+""}""
+
+directionlist ::= ""["" ws beatdir ("","" ws beatdir)* ws ""]""
+
+beatdir ::= ""{"" ws
+  ""\""beatIndex\"":"" ws integer "","" ws
+  ""\""headTilt\"":"" ws number "","" ws
+  ""\""bodyLean\"":"" ws number "","" ws
+  ""\""shakeIntensity\"":"" ws number "","" ws
+  ""\""handPose\"":"" ws handposeenum "","" ws
+  ""\""cameraZoom\"":"" ws number "","" ws
+  ""\""artTags\"":"" ws taglist ws
+""}""
+
+handposeenum ::= ""\""idle\"""" | ""\""pointing\"""" | ""\""defensive\"""" | ""\""crossed\"""" | ""\""reaching\"""" | ""\""head_hold\""""
+taglist ::= ""["" ws string ("","" ws string ("","" ws string)?)? ws ""]""
+string ::= ""\"""" ([^""\\\x7F\x00-\x1F] | ""\\"" ([""\\/bfnrt] | ""u"" [0-9a-fA-F]{4}))* ""\""""
+integer ::= [0-9]+
 number ::= ""-""? ([0-9] | [1-9] [0-9]*) (""."" [0-9]+)?
-boolean ::= ""true"" | ""false""
-stringlist ::= ""["" ws (string ("","" ws string)*)? ws ""]""
 ws ::= [ \t\n\r]*";
 
         public const string RealityCheckGbnf = @"
