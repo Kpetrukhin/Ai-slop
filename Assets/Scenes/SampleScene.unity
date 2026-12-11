@@ -2233,18 +2233,18 @@ MonoBehaviour:
   _numThreads: 6
   _numGPULayers: 36
   _parallelPrompts: 1
-  _contextSize: 1487
+  _contextSize: 2639
   _batchSize: 512
-  _model: qwen2.5-3b-instruct-q4_k_m.gguf
+  _model: Qwen3-4B-Instruct-2507-Q4_K_M.gguf
   _flashAttention: 0
   _reasoning: 0
   _lora: 
   _loraWeights: 
   dontDestroyOnLoad: 1
   _embeddingsOnly: 0
-  _embeddingLength: 2048
+  _embeddingLength: 2560
   minContextLength: 0
-  maxContextLength: 32768
+  maxContextLength: 262144
 --- !u!4 &1529575439
 Transform:
   m_ObjectHideFlags: 0
