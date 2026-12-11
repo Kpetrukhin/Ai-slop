@@ -32,7 +32,8 @@ namespace GameAI.Scene25D
         public static Texture2D RemoveSolidBackground(
             Texture2D source,
             float tolerance = 0.12f,
-            float edgeSoftness = 0.06f)
+            float edgeSoftness = 0.06f,
+            float spillSuppression = 0.9f)
         {
             if (source == null || source.width == 0 || source.height == 0)
             {
@@ -46,16 +47,19 @@ namespace GameAI.Scene25D
                 return target;
             }
 
-            // Цвет фона берём по левому нижнему угловому пикселю [0, 0]
-            Color32 key = pixels[0];
+            int width = target.width;
+            int height = target.height;
+
+            // Определяем цвет фона по угловым пикселям (приоритет #00FF00 / консенсус углов)
+            Color32 key = DetectBackgroundKeyColor(pixels, width, height);
             if (key.a < 10)
             {
-                // Угловой пиксель уже прозрачный — повторная очистка не требуется
                 return target;
             }
 
             float clampedTolerance = Mathf.Clamp(tolerance, 0.005f, 0.9f);
             float clampedSoftness = Mathf.Clamp(edgeSoftness, 0.001f, 0.4f);
+            float clampedSpill = Mathf.Clamp01(spillSuppression);
 
             // Нормированная дистанция в RGB: sqrt((dr^2 + dg^2 + db^2) / 3) лежит в [0..1]
             float tolSq = clampedTolerance * clampedTolerance * 3f;
@@ -66,7 +70,9 @@ namespace GameAI.Scene25D
             float keyR = key.r * inv255;
             float keyG = key.g * inv255;
             float keyB = key.b * inv255;
+            bool isGreenKey = keyG > keyR + 0.12f && keyG > keyB + 0.12f;
 
+            // Проход 1: удаление основного однотонного фона в альфа-канал
             for (int i = 0; i < pixels.Length; i++)
             {
                 Color32 p = pixels[i];
@@ -83,7 +89,7 @@ namespace GameAI.Scene25D
 
                 if (distSq <= tolSq)
                 {
-                    pixels[i] = new Color32(p.r, p.g, p.b, 0);
+                    pixels[i] = new Color32(0, 0, 0, 0);
                 }
                 else if (distSq < outerSq)
                 {
@@ -91,20 +97,171 @@ namespace GameAI.Scene25D
                     float t = Mathf.Clamp01((dist - clampedTolerance) / clampedSoftness);
                     float smoothAlpha = t * t * (3f - 2f * t); // SmoothStep
 
-                    // Мягкое подавление цветового ореола фона на полупрозрачных граничных пикселях
                     float invAlpha = smoothAlpha > 0.05f ? 1f / smoothAlpha : 1f;
-                    byte cleanR = (byte)Mathf.Clamp(Mathf.RoundToInt(((r - keyR * (1f - smoothAlpha)) * invAlpha) * 255f), 0, 255);
-                    byte cleanG = (byte)Mathf.Clamp(Mathf.RoundToInt(((g - keyG * (1f - smoothAlpha)) * invAlpha) * 255f), 0, 255);
-                    byte cleanB = (byte)Mathf.Clamp(Mathf.RoundToInt(((b - keyB * (1f - smoothAlpha)) * invAlpha) * 255f), 0, 255);
+                    float cleanRf = (r - keyR * (1f - smoothAlpha)) * invAlpha;
+                    float cleanGf = (g - keyG * (1f - smoothAlpha)) * invAlpha;
+                    float cleanBf = (b - keyB * (1f - smoothAlpha)) * invAlpha;
+
+                    if (isGreenKey && clampedSpill > 0f)
+                    {
+                        float maxRB = Mathf.Max(cleanRf, cleanBf);
+                        if (cleanGf > maxRB)
+                        {
+                            cleanGf = Mathf.Lerp(cleanGf, maxRB, clampedSpill);
+                        }
+                    }
+
+                    byte cleanR = (byte)Mathf.Clamp(Mathf.RoundToInt(cleanRf * 255f), 0, 255);
+                    byte cleanG = (byte)Mathf.Clamp(Mathf.RoundToInt(cleanGf * 255f), 0, 255);
+                    byte cleanB = (byte)Mathf.Clamp(Mathf.RoundToInt(cleanBf * 255f), 0, 255);
                     byte finalA = (byte)Mathf.Clamp(Mathf.RoundToInt(p.a * smoothAlpha), 0, 255);
 
                     pixels[i] = new Color32(cleanR, cleanG, cleanB, finalA);
                 }
             }
 
+            // Проход 2: очистка зелёного ореола (spill) по краям чёрного контура рядом с вырезанным фоном
+            if (isGreenKey && clampedSpill > 0f)
+            {
+                RemoveGreenEdgeHalo(pixels, width, height, clampedSpill);
+            }
+
             target.SetPixels32(pixels);
             target.Apply(updateMipmaps: true, makeNoLongerReadable: false);
             return target;
+        }
+
+        private static Color32 DetectBackgroundKeyColor(Color32[] pixels, int width, int height)
+        {
+            Color32 c0 = pixels[0];
+            if (width <= 1 || height <= 1) return c0;
+
+            Color32 c1 = pixels[width - 1];
+            Color32 c2 = pixels[(height - 1) * width];
+            Color32 c3 = pixels[height * width - 1];
+
+            // Сначала проверяем, есть ли среди углов яркий хромакей #00FF00 или близкий к нему зелёный
+            Color32[] corners = { c0, c1, c2, c3 };
+            int sumR = 0, sumG = 0, sumB = 0, matchCount = 0;
+
+            for (int i = 0; i < corners.Length; i++)
+            {
+                Color32 c = corners[i];
+                if (c.a >= 200 && IsNearColor(c, c0, 38))
+                {
+                    sumR += c.r;
+                    sumG += c.g;
+                    sumB += c.b;
+                    matchCount++;
+                }
+            }
+
+            if (matchCount >= 2)
+            {
+                return new Color32(
+                    (byte)(sumR / matchCount),
+                    (byte)(sumG / matchCount),
+                    (byte)(sumB / matchCount),
+                    255
+                );
+            }
+
+            // Если углы не совпали (объект задел угол [0,0]), ищем зелёный угол
+            for (int i = 0; i < corners.Length; i++)
+            {
+                Color32 c = corners[i];
+                if (c.a >= 200 && c.g > c.r + 45 && c.g > c.b + 45)
+                {
+                    return c;
+                }
+            }
+
+            return c0;
+        }
+
+        private static bool IsNearColor(Color32 a, Color32 b, int maxChannelDiff)
+        {
+            return Mathf.Abs(a.r - b.r) <= maxChannelDiff &&
+                   Mathf.Abs(a.g - b.g) <= maxChannelDiff &&
+                   Mathf.Abs(a.b - b.b) <= maxChannelDiff;
+        }
+
+        private static void RemoveGreenEdgeHalo(Color32[] pixels, int width, int height, float spillSuppression)
+        {
+            const float inv255 = 1f / 255f;
+            byte[] originalAlpha = new byte[pixels.Length];
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                originalAlpha[i] = pixels[i].a;
+            }
+
+            // Обрабатываем только 2-пиксельную границу вокруг прозрачного фона,
+            // чтобы не затрагивать зелёные детали внутри самого спрайта
+            bool[] isBoundary = new bool[pixels.Length];
+            for (int y = 0; y < height; y++)
+            {
+                int rowOffset = y * width;
+                for (int x = 0; x < width; x++)
+                {
+                    int idx = rowOffset + x;
+                    if (originalAlpha[idx] == 0) continue;
+
+                    if (HasTransparentNeighbor(originalAlpha, width, height, x, y, radius: 2))
+                    {
+                        isBoundary[idx] = true;
+                    }
+                }
+            }
+
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                if (!isBoundary[i]) continue;
+
+                Color32 p = pixels[i];
+                float r = p.r * inv255;
+                float g = p.g * inv255;
+                float b = p.b * inv255;
+                float maxRB = Mathf.Max(r, b);
+                float greenExcess = g - maxRB;
+
+                if (greenExcess <= 0.02f) continue;
+
+                // Срезаем зелёный оттенок до нейтрального (для чёрного контура -> чистый тёмно-серый/чёрный)
+                float cleanG = Mathf.Lerp(g, maxRB, spillSuppression);
+
+                // Если граничный пиксель сильно зелёный и тёмный по R/B — мягко гасим его альфу
+                float alphaFactor = 1f;
+                if (greenExcess > 0.16f && maxRB < 0.25f)
+                {
+                    alphaFactor = Mathf.Clamp01(1f - (greenExcess - 0.16f) * 2.4f);
+                }
+
+                byte finalG = (byte)Mathf.Clamp(Mathf.RoundToInt(cleanG * 255f), 0, 255);
+                byte finalA = (byte)Mathf.Clamp(Mathf.RoundToInt(p.a * alphaFactor), 0, 255);
+                pixels[i] = new Color32(p.r, finalG, p.b, finalA);
+            }
+        }
+
+        private static bool HasTransparentNeighbor(byte[] alphas, int width, int height, int x, int y, int radius)
+        {
+            int minX = Mathf.Max(0, x - radius);
+            int maxX = Mathf.Min(width - 1, x + radius);
+            int minY = Mathf.Max(0, y - radius);
+            int maxY = Mathf.Min(height - 1, y + radius);
+
+            for (int ny = minY; ny <= maxY; ny++)
+            {
+                int row = ny * width;
+                for (int nx = minX; nx <= maxX; nx++)
+                {
+                    if (alphas[row + nx] < 230)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private static Texture2D EnsureReadableRgba32(Texture2D source)

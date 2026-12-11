@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace GameAI.Scene25D
@@ -64,6 +66,16 @@ namespace GameAI.Scene25D
         [SerializeField, Range(0.01f, 0.5f)] private float chromaKeyTolerance = 0.12f;
         [SerializeField, Range(0.005f, 0.25f)] private float chromaKeyEdgeSoftness = 0.06f;
 
+        [Header("Tag Matching Cache")]
+        [SerializeField, Range(0.2f, 1.0f)] private float tagSimilarityThreshold = 0.5f;
+
+        private static readonly HashSet<string> StopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "a", "an", "the", "of", "in", "on", "at", "with", "and", "or", "for", "to",
+            "2d", "flat", "illustration", "bold", "black", "outline", "isolated", "solid",
+            "bright", "green", "background", "moody", "lighting", "game", "asset", "sprite", "prop"
+        };
+
         private readonly Dictionary<string, AssetCatalogEntry> _entriesById =
             new Dictionary<string, AssetCatalogEntry>(StringComparer.OrdinalIgnoreCase);
 
@@ -74,6 +86,7 @@ namespace GameAI.Scene25D
             new Dictionary<string, Sprite>(StringComparer.OrdinalIgnoreCase);
 
         private AssetCatalogDatabase _database = new AssetCatalogDatabase();
+        private bool _isCatalogLoaded;
 
         public string CatalogFilePath => Path.Combine(Application.persistentDataPath, catalogFileName);
         public string GeneratedSpritesDirectory => Path.Combine(Application.persistentDataPath, generatedSpritesFolder);
@@ -134,6 +147,8 @@ namespace GameAI.Scene25D
             {
                 SaveCatalog();
             }
+
+            _isCatalogLoaded = true;
         }
 
         /// <summary>
@@ -160,11 +175,13 @@ namespace GameAI.Scene25D
 
         public bool HasAsset(string assetId)
         {
+            EnsureCatalogLoaded();
             return !string.IsNullOrWhiteSpace(assetId) && _entriesById.ContainsKey(assetId.Trim());
         }
 
         public bool TryGetAsset(string assetId, out AssetCatalogEntry entry)
         {
+            EnsureCatalogLoaded();
             if (string.IsNullOrWhiteSpace(assetId))
             {
                 entry = null;
@@ -174,10 +191,196 @@ namespace GameAI.Scene25D
         }
 
         /// <summary>
+        /// Ищет в каталоге уже существующий ассет той же категории по пересечению тегов (без вызова sd-cli.exe).
+        /// </summary>
+        public bool TryFindSimilarAssetByTags(
+            string category,
+            IReadOnlyList<string> queryTags,
+            out AssetCatalogEntry bestMatch,
+            float minMatchScore = -1f)
+        {
+            EnsureCatalogLoaded();
+            bestMatch = null;
+
+            HashSet<string> queryTokens = NormalizeTokenSet(queryTags);
+            if (queryTokens.Count == 0 || _database?.assets == null || _database.assets.Count == 0)
+            {
+                return false;
+            }
+
+            string normalizedCategory = string.IsNullOrWhiteSpace(category)
+                ? string.Empty
+                : AssetCategory.Normalize(category);
+            float threshold = minMatchScore > 0f ? minMatchScore : tagSimilarityThreshold;
+            float bestScore = 0f;
+
+            for (int i = 0; i < _database.assets.Count; i++)
+            {
+                AssetCatalogEntry candidate = _database.assets[i];
+                if (candidate == null || string.IsNullOrWhiteSpace(candidate.assetId)) continue;
+
+                if (!string.IsNullOrEmpty(normalizedCategory) &&
+                    !string.Equals(AssetCategory.Normalize(candidate.category), normalizedCategory, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string resolvedPath = ResolveAssetFilePath(candidate.filePath);
+                if (string.IsNullOrEmpty(resolvedPath) || !File.Exists(resolvedPath))
+                {
+                    continue;
+                }
+
+                HashSet<string> candidateTokens = NormalizeTokenSet(candidate.tags);
+                AddTokenizedText(candidateTokens, candidate.assetId);
+                if (candidateTokens.Count == 0) continue;
+
+                int matches = 0;
+                foreach (string token in queryTokens)
+                {
+                    if (candidateTokens.Contains(token))
+                    {
+                        matches++;
+                    }
+                }
+
+                if (matches == 0) continue;
+
+                // F1-подобная метрика пересечения токенов
+                float score = (2f * matches) / (queryTokens.Count + candidateTokens.Count);
+                if (score >= threshold && score > bestScore)
+                {
+                    bestScore = score;
+                    bestMatch = candidate;
+                }
+            }
+
+            return bestMatch != null;
+        }
+
+        /// <summary>
+        /// Ищет похожий ассет по тегам и ключевым словам из промпта.
+        /// </summary>
+        public bool TryFindSimilarAssetForPrompt(
+            string category,
+            string prompt,
+            IReadOnlyList<string> extraTags,
+            out AssetCatalogEntry bestMatch,
+            float minMatchScore = -1f)
+        {
+            List<string> combined = ExtractTagsFromText(prompt);
+            if (extraTags != null)
+            {
+                for (int i = 0; i < extraTags.Count; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(extraTags[i]))
+                    {
+                        combined.Add(extraTags[i]);
+                    }
+                }
+            }
+
+            return TryFindSimilarAssetByTags(category, combined, out bestMatch, minMatchScore);
+        }
+
+        /// <summary>
+        /// Проверяет каталог по assetId и тегам: если похожий ассет уже есть, возвращает его мгновенно.
+        /// Иначе запускает LocalImageGenerator, чистит зелёный фон (для пропсов/стен), сохраняет PNG и обновляет JSON.
+        /// </summary>
+        public async Task<AssetCatalogEntry> GetOrGenerateAssetAsync(
+            string assetId,
+            string category,
+            string prompt,
+            List<string> tags,
+            LocalImageGenerator generator,
+            float defaultScale = 0f,
+            CancellationToken cancellationToken = default)
+        {
+            EnsureCatalogLoaded();
+            string normalizedCategory = AssetCategory.Normalize(category);
+
+            // 1. Точное совпадение по assetId
+            if (!string.IsNullOrWhiteSpace(assetId) && TryGetAsset(assetId, out AssetCatalogEntry exactEntry))
+            {
+                string exactPath = ResolveAssetFilePath(exactEntry.filePath);
+                if (!string.IsNullOrEmpty(exactPath) && File.Exists(exactPath))
+                {
+                    return exactEntry;
+                }
+            }
+
+            // 2. Поиск похожего ассета по тегам без запуска sd-cli.exe
+            if (TryFindSimilarAssetForPrompt(normalizedCategory, prompt, tags, out AssetCatalogEntry similarEntry))
+            {
+                Debug.Log($"[AssetCatalogManager] Найден похожий ассет '{similarEntry.assetId}' по тегам — генерация пропущена.");
+                return similarEntry;
+            }
+
+            if (generator == null)
+            {
+                Debug.LogWarning("[AssetCatalogManager] LocalImageGenerator не задан, нечего генерировать.");
+                return null;
+            }
+
+            bool isProp = ChromaKeyProcessor.ShouldApplyChromaKey(normalizedCategory);
+            Texture2D generatedTex = await generator.GenerateImageAsync(prompt, isProp, cancellationToken);
+            if (generatedTex == null)
+            {
+                return null;
+            }
+
+            if (isProp)
+            {
+                Texture2D cleaned = ChromaKeyProcessor.RemoveSolidBackground(
+                    generatedTex,
+                    chromaKeyTolerance,
+                    chromaKeyEdgeSoftness
+                );
+                if (cleaned != generatedTex)
+                {
+                    if (Application.isPlaying) Destroy(generatedTex);
+                    else DestroyImmediate(generatedTex);
+                    generatedTex = cleaned;
+                }
+            }
+
+            List<string> finalTags = (tags != null && tags.Count > 0)
+                ? new List<string>(tags)
+                : ExtractTagsFromText(prompt);
+
+            string finalAssetId = !string.IsNullOrWhiteSpace(assetId)
+                ? assetId.Trim()
+                : $"{normalizedCategory}_{string.Join("_", finalTags.GetRange(0, Math.Min(3, finalTags.Count)))}";
+
+            return SaveGeneratedAssetAndRegister(
+                finalAssetId,
+                normalizedCategory,
+                finalTags,
+                defaultScale,
+                generatedTex
+            );
+        }
+
+        public async Task<Texture2D> GetOrGenerateTextureAsync(
+            string assetId,
+            string category,
+            string prompt,
+            List<string> tags,
+            LocalImageGenerator generator,
+            float defaultScale = 0f,
+            CancellationToken cancellationToken = default)
+        {
+            AssetCatalogEntry entry = await GetOrGenerateAssetAsync(
+                assetId, category, prompt, tags, generator, defaultScale, cancellationToken);
+            return entry != null ? GetOrLoadTexture(entry.assetId) : null;
+        }
+
+        /// <summary>
         /// Регистрирует новый ассет или обновляет существующий, сбрасывая устаревший кэш и сохраняя JSON.
         /// </summary>
         public void RegisterOrUpdateAsset(AssetCatalogEntry entry, bool saveImmediately = true)
         {
+            EnsureCatalogLoaded();
             if (entry == null || string.IsNullOrWhiteSpace(entry.assetId)) return;
 
             RegisterAssetInternal(entry);
@@ -238,6 +441,7 @@ namespace GameAI.Scene25D
         /// </summary>
         public string GetCatalogSummaryForPrompt()
         {
+            EnsureCatalogLoaded();
             if (_database == null || _database.assets == null || _database.assets.Count == 0)
             {
                 return "[AVAILABLE_ASSETS]: (empty)";
@@ -529,6 +733,71 @@ namespace GameAI.Scene25D
                 defaultScale = src.defaultScale,
                 filePath = src.filePath
             };
+        }
+
+        private void EnsureCatalogLoaded()
+        {
+            if (!_isCatalogLoaded)
+            {
+                LoadCatalog();
+            }
+        }
+
+        public static List<string> ExtractTagsFromText(string text)
+        {
+            List<string> result = new List<string>();
+            if (string.IsNullOrWhiteSpace(text)) return result;
+
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AddTokenizedText(seen, text);
+            result.AddRange(seen);
+            return result;
+        }
+
+        private static HashSet<string> NormalizeTokenSet(IReadOnlyList<string> rawTags)
+        {
+            HashSet<string> tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (rawTags == null) return tokens;
+
+            for (int i = 0; i < rawTags.Count; i++)
+            {
+                AddTokenizedText(tokens, rawTags[i]);
+            }
+
+            return tokens;
+        }
+
+        private static void AddTokenizedText(HashSet<string> target, string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+
+            StringBuilder word = new StringBuilder(24);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (char.IsLetterOrDigit(c))
+                {
+                    word.Append(char.ToLowerInvariant(c));
+                }
+                else if (word.Length > 0)
+                {
+                    TryAddToken(target, word.ToString());
+                    word.Clear();
+                }
+            }
+
+            if (word.Length > 0)
+            {
+                TryAddToken(target, word.ToString());
+            }
+        }
+
+        private static void TryAddToken(HashSet<string> target, string token)
+        {
+            if (token.Length >= 2 && !StopWords.Contains(token))
+            {
+                target.Add(token);
+            }
         }
 
         private static string SanitizeFileName(string rawName)

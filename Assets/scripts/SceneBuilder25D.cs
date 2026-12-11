@@ -91,6 +91,7 @@ ws ::= [ \t\n\r]*";
 
         [Header("Core References")]
         [SerializeField] private AssetCatalogManager catalogManager;
+        [SerializeField] private LocalImageGenerator localImageGenerator;
         [SerializeField] private Transform sceneContainer;
 
         [Header("2.5D Layout Settings (X & Z Plane)")]
@@ -109,6 +110,7 @@ ws ::= [ \t\n\r]*";
         [SerializeField] private Material spriteMaterialOverride;
 
         [Header("Z-Image-Turbo Local Generator")]
+        [SerializeField] private bool preferLocalCliGenerator = true;
         [SerializeField] private string zImageEndpoint = "http://127.0.0.1:7860/sdapi/v1/txt2img";
         [SerializeField] private ZImagePayloadMode payloadMode = ZImagePayloadMode.Automatic1111SdApi;
         [SerializeField] private int generatedImageSize = 512;
@@ -150,6 +152,10 @@ ws ::= [ \t\n\r]*";
             if (catalogManager == null)
             {
                 catalogManager = FindFirstObjectByType<AssetCatalogManager>();
+            }
+            if (localImageGenerator == null)
+            {
+                localImageGenerator = FindFirstObjectByType<LocalImageGenerator>();
             }
 
             EnsureSceneHierarchy();
@@ -217,6 +223,8 @@ ws ::= [ \t\n\r]*";
             // 1. Индексируем явно заказанные недостающие ассеты из missingAssetsToGenerate
             Dictionary<string, MissingAssetRequest> missingLookup =
                 new Dictionary<string, MissingAssetRequest>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> reusedByTagLookup =
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             if (layout.missingAssetsToGenerate != null)
             {
@@ -227,7 +235,19 @@ ws ::= [ \t\n\r]*";
 
                     req.assetId = req.assetId.Trim();
                     req.category = AssetCategory.Normalize(req.category);
-                    if (!missingLookup.ContainsKey(req.assetId) && !catalogManager.HasAsset(req.assetId))
+                    if (catalogManager.HasAsset(req.assetId)) continue;
+
+                    if (catalogManager.TryFindSimilarAssetForPrompt(
+                            req.category,
+                            req.imagePrompt ?? req.assetId.Replace('_', ' '),
+                            req.tags,
+                            out AssetCatalogEntry similar))
+                    {
+                        reusedByTagLookup[req.assetId] = similar.assetId;
+                        continue;
+                    }
+
+                    if (!missingLookup.ContainsKey(req.assetId))
                     {
                         missingLookup[req.assetId] = req;
                         EnqueueAssetGeneration(req);
@@ -243,6 +263,10 @@ ws ::= [ \t\n\r]*";
                 {
                     ApplyFloorAsset(floorId);
                 }
+                else if (TryResolveSimilarAssetId(floorId, AssetCategory.Floor, reusedByTagLookup, out string matchedFloorId))
+                {
+                    ApplyFloorAsset(matchedFloorId);
+                }
                 else
                 {
                     _pendingFloorId = floorId;
@@ -257,6 +281,10 @@ ws ::= [ \t\n\r]*";
                 if (catalogManager.HasAsset(wallId))
                 {
                     ApplyWallAsset(wallId);
+                }
+                else if (TryResolveSimilarAssetId(wallId, AssetCategory.Wall, reusedByTagLookup, out string matchedWallId))
+                {
+                    ApplyWallAsset(matchedWallId);
                 }
                 else
                 {
@@ -276,6 +304,11 @@ ws ::= [ \t\n\r]*";
                     prop.assetId = prop.assetId.Trim();
                     if (catalogManager.HasAsset(prop.assetId))
                     {
+                        SpawnProp(prop);
+                    }
+                    else if (TryResolveSimilarAssetId(prop.assetId, AssetCategory.Prop, reusedByTagLookup, out string matchedPropId))
+                    {
+                        prop.assetId = matchedPropId;
                         SpawnProp(prop);
                     }
                     else
@@ -396,6 +429,32 @@ ws ::= [ \t\n\r]*";
 
         #region Очередь генерации недостающих ассетов (Z-Image-Turbo)
 
+        private bool TryResolveSimilarAssetId(
+            string requestedAssetId,
+            string category,
+            Dictionary<string, string> reusedByTagLookup,
+            out string matchedAssetId)
+        {
+            if (reusedByTagLookup.TryGetValue(requestedAssetId, out matchedAssetId))
+            {
+                return true;
+            }
+
+            if (catalogManager != null &&
+                catalogManager.TryFindSimilarAssetForPrompt(
+                    category,
+                    requestedAssetId.Replace('_', ' '),
+                    null,
+                    out AssetCatalogEntry similar))
+            {
+                matchedAssetId = similar.assetId;
+                return true;
+            }
+
+            matchedAssetId = null;
+            return false;
+        }
+
         private void EnsureQueuedIfUnlisted(
             string assetId,
             string category,
@@ -404,16 +463,12 @@ ws ::= [ \t\n\r]*";
             if (!autoQueueUnlistedMissingAssets || explicitRequests.ContainsKey(assetId)) return;
 
             string readableName = assetId.Replace('_', ' ');
-            string bgHint = ChromaKeyProcessor.ShouldApplyChromaKey(category)
-                ? "isolated on solid pure white background, no shadows, clean edges"
-                : "seamless top-down texture, flat lighting";
-
             MissingAssetRequest fallbackReq = new MissingAssetRequest
             {
                 assetId = assetId,
                 category = category,
-                imagePrompt = $"{readableName}, 2d game asset, {bgHint}",
-                tags = new List<string>(readableName.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                imagePrompt = readableName,
+                tags = AssetCatalogManager.ExtractTagsFromText(readableName)
             };
             EnqueueAssetGeneration(fallbackReq);
         }
@@ -444,6 +499,33 @@ ws ::= [ \t\n\r]*";
 
                     try
                     {
+                        string category = AssetCategory.Normalize(request.category);
+                        AssetCatalogEntry savedEntry = null;
+
+                        if (CustomImageGeneratorAsync == null && preferLocalCliGenerator && localImageGenerator != null)
+                        {
+                            string prompt = !string.IsNullOrWhiteSpace(request.imagePrompt)
+                                ? request.imagePrompt.Trim()
+                                : request.assetId.Replace('_', ' ');
+
+                            savedEntry = await catalogManager.GetOrGenerateAssetAsync(
+                                request.assetId,
+                                category,
+                                prompt,
+                                request.tags,
+                                localImageGenerator,
+                                request.defaultScale,
+                                token
+                            );
+
+                            if (savedEntry != null)
+                            {
+                                SpawnPendingOccurrences(request.assetId, savedEntry.assetId);
+                                OnMissingAssetGeneratedAndSpawned?.Invoke(savedEntry);
+                            }
+                            continue;
+                        }
+
                         byte[] rawPng = CustomImageGeneratorAsync != null
                             ? await CustomImageGeneratorAsync(request, token)
                             : await RequestImageFromZImageTurboAsync(request, token);
@@ -452,7 +534,7 @@ ws ::= [ \t\n\r]*";
 
                         if (rawPng == null || rawPng.Length == 0)
                         {
-                            Debug.LogWarning($"[SceneBuilder25D] Z-Image-Turbo вернул пустые данные для '{request.assetId}'.");
+                            Debug.LogWarning($"[SceneBuilder25D] Генератор изображений вернул пустые данные для '{request.assetId}'.");
                             continue;
                         }
 
@@ -468,7 +550,6 @@ ws ::= [ \t\n\r]*";
                             continue;
                         }
 
-                        string category = AssetCategory.Normalize(request.category);
                         if (ChromaKeyProcessor.ShouldApplyChromaKey(category))
                         {
                             Texture2D cleaned = ChromaKeyProcessor.RemoveSolidBackground(
@@ -483,7 +564,7 @@ ws ::= [ \t\n\r]*";
                             }
                         }
 
-                        AssetCatalogEntry savedEntry = catalogManager.SaveGeneratedAssetAndRegister(
+                        savedEntry = catalogManager.SaveGeneratedAssetAndRegister(
                             request.assetId,
                             category,
                             request.tags,
@@ -493,7 +574,7 @@ ws ::= [ \t\n\r]*";
 
                         if (savedEntry != null)
                         {
-                            SpawnPendingOccurrences(savedEntry.assetId);
+                            SpawnPendingOccurrences(request.assetId, savedEntry.assetId);
                             OnMissingAssetGeneratedAndSpawned?.Invoke(savedEntry);
                         }
                     }
@@ -518,25 +599,26 @@ ws ::= [ \t\n\r]*";
             }
         }
 
-        private void SpawnPendingOccurrences(string assetId)
+        private void SpawnPendingOccurrences(string requestedAssetId, string resolvedAssetId)
         {
-            if (string.Equals(_pendingFloorId, assetId, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(_pendingFloorId, requestedAssetId, StringComparison.OrdinalIgnoreCase))
             {
                 _pendingFloorId = null;
-                ApplyFloorAsset(assetId);
+                ApplyFloorAsset(resolvedAssetId);
             }
 
-            if (string.Equals(_pendingWallId, assetId, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(_pendingWallId, requestedAssetId, StringComparison.OrdinalIgnoreCase))
             {
                 _pendingWallId = null;
-                ApplyWallAsset(assetId);
+                ApplyWallAsset(resolvedAssetId);
             }
 
-            if (_pendingPropsByAssetId.TryGetValue(assetId, out List<PropPlacementData> pendingList))
+            if (_pendingPropsByAssetId.TryGetValue(requestedAssetId, out List<PropPlacementData> pendingList))
             {
-                _pendingPropsByAssetId.Remove(assetId);
+                _pendingPropsByAssetId.Remove(requestedAssetId);
                 for (int i = 0; i < pendingList.Count; i++)
                 {
+                    pendingList[i].assetId = resolvedAssetId;
                     SpawnProp(pendingList[i]);
                 }
             }
