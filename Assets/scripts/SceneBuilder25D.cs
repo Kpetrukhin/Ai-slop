@@ -42,6 +42,12 @@ namespace GameAI.Scene25D
 
     #endregion
 
+    public enum GraphicsDetailLevel
+    {
+        Minimum_3Layers = 0,
+        Ultra_7Layers = 1
+    }
+
     /// <summary>
     /// Сборщик 2.5D-сцены из JSON-схемы Qwen 2.5 3B.
     /// Проверяет наличие floor/wall/props в AssetCatalogManager, заказывает недостающие ассеты
@@ -92,11 +98,23 @@ ws ::= [ \t\n\r]*";
         [Header("Core References")]
         [SerializeField] private AssetCatalogManager catalogManager;
         [SerializeField] private LocalImageGenerator localImageGenerator;
-        [SerializeField] private Transform sceneContainer;
+
+        [Header("Scene Anchors (Auto-Created in Awake)")]
+        [SerializeField] private Transform floorAnchor;
+        [SerializeField] private Transform wallAnchor;
+        [SerializeField] private Transform propsContainer;
+
+        [Header("Graphics Detail & Layering")]
+        [SerializeField] private GraphicsDetailLevel detailLevel = GraphicsDetailLevel.Ultra_7Layers;
+        [SerializeField, Min(1)] private int minimumModeMaxProps = 2;
+        [SerializeField] private Vector2 foregroundLayerBoundsZ = new Vector2(-4f, -1f);
+        [SerializeField] private bool createAmbientParticlesInUltra = true;
+        [Tooltip("Опциональные объекты с частицами, активные только в режиме Ultra_7Layers.")]
+        [SerializeField] private GameObject[] ultraOnlyParticleObjects;
 
         [Header("2.5D Layout Settings (X & Z Plane)")]
         [SerializeField] private Vector2 floorWorldSize = new Vector2(24f, 14f);
-        [SerializeField] private float wallPosZ = 6.5f;
+        [SerializeField] private float wallPosZ = 8f;
         [SerializeField] private bool stretchWallToFloorWidth = true;
         [SerializeField] private float spriteTiltAngle = 20f;
         [SerializeField] private Vector2 propBoundsX = new Vector2(-10f, 10f);
@@ -128,6 +146,12 @@ ws ::= [ \t\n\r]*";
         /// </summary>
         public Func<MissingAssetRequest, CancellationToken, Task<byte[]>> CustomImageGeneratorAsync { get; set; }
 
+        public GraphicsDetailLevel DetailLevel
+        {
+            get => detailLevel;
+            set => SetDetailLevel(value, rebuildCurrentScene: false);
+        }
+
         public event Action<SceneLayoutResponse> OnSceneLayoutApplied;
         public event Action<AssetCatalogEntry> OnMissingAssetGeneratedAndSpawned;
 
@@ -135,6 +159,11 @@ ws ::= [ \t\n\r]*";
         private Material _runtimeFloorMaterial;
         private SpriteRenderer _wallRenderer;
         private Transform _propsRoot;
+        private ParticleSystem _ambientParticles;
+        private Material _runtimeParticleMaterial;
+        private Texture2D _runtimeParticleTexture;
+        private SceneLayoutResponse _lastAppliedLayout;
+        private int _spawnedPropsThisScene;
 
         private string _pendingFloorId;
         private string _pendingWallId;
@@ -160,7 +189,9 @@ ws ::= [ \t\n\r]*";
                 localImageGenerator = FindFirstObjectByType<LocalImageGenerator>();
             }
 
+            EnsureAnchors();
             EnsureSceneHierarchy();
+            ApplyGraphicsDetailEffects();
         }
 
         private void OnDestroy()
@@ -183,6 +214,30 @@ ws ::= [ \t\n\r]*";
             {
                 Destroy(_runtimeFloorMaterial);
             }
+
+            if (_runtimeParticleMaterial != null)
+            {
+                Destroy(_runtimeParticleMaterial);
+            }
+
+            if (_runtimeParticleTexture != null)
+            {
+                Destroy(_runtimeParticleTexture);
+            }
+        }
+
+        /// <summary>
+        /// Переключает качество детализации сцены (Minimum_3Layers / Ultra_7Layers) и при необходимости перестраивает текущую сцену.
+        /// </summary>
+        public void SetDetailLevel(GraphicsDetailLevel newLevel, bool rebuildCurrentScene = true)
+        {
+            detailLevel = newLevel;
+            ApplyGraphicsDetailEffects();
+
+            if (rebuildCurrentScene && _lastAppliedLayout != null)
+            {
+                BuildScene(_lastAppliedLayout);
+            }
         }
 
         /// <summary>
@@ -194,8 +249,18 @@ ws ::= [ \t\n\r]*";
                 ? catalogManager.GetCatalogSummaryForPrompt()
                 : "[AVAILABLE_ASSETS]: (catalog unavailable)";
 
+            float effectiveWallZ = wallAnchor != null ? wallAnchor.localPosition.z : wallPosZ;
+            float minPromptZ = detailLevel == GraphicsDetailLevel.Minimum_3Layers
+                ? Mathf.Max(0f, propBoundsZ.x)
+                : Mathf.Min(propBoundsZ.x, foregroundLayerBoundsZ.x);
+
+            string detailHint = detailLevel == GraphicsDetailLevel.Minimum_3Layers
+                ? $"[DETAIL_LEVEL]: Minimum_3Layers (spawn only floor, back wall, and up to {Mathf.Max(1, minimumModeMaxProps)} key props at posZ >= 0; NO foreground Z < 0 props; NO particles)."
+                : $"[DETAIL_LEVEL]: Ultra_7Layers (spawn all props including foreground framing layer at posZ in [{foregroundLayerBoundsZ.x:0.#}, {foregroundLayerBoundsZ.y:0.#}] in front of player).";
+
             return $"{catalogSummary}\n" +
-                   $"[SCENE_BOUNDS]: posX in [{propBoundsX.x:0.#}, {propBoundsX.y:0.#}], posZ in [{propBoundsZ.x:0.#}, {propBoundsZ.y:0.#}], wallZ={wallPosZ:0.#}.";
+                   $"[SCENE_BOUNDS]: posX in [{propBoundsX.x:0.#}, {propBoundsX.y:0.#}], posZ in [{minPromptZ:0.#}, {propBoundsZ.y:0.#}], wallZ={effectiveWallZ:0.#}.\n" +
+                   detailHint;
         }
 
         /// <summary>
@@ -275,6 +340,8 @@ ws ::= [ \t\n\r]*";
         {
             if (layout == null) return;
 
+            _lastAppliedLayout = layout;
+
             if (catalogManager == null)
             {
                 catalogManager = FindFirstObjectByType<AssetCatalogManager>();
@@ -287,6 +354,10 @@ ws ::= [ \t\n\r]*";
 
             EnsureSceneHierarchy();
             ClearDynamicPropsAndPending();
+            ApplyGraphicsDetailEffects();
+
+            List<PropPlacementData> selectedProps = SelectPropsForDetailLevel(layout.props);
+            HashSet<string> activeAssetIds = CollectRequiredAssetIds(layout.floorId, layout.wallId, selectedProps);
 
             // 1. Индексируем явно заказанные недостающие ассеты из missingAssetsToGenerate
             Dictionary<string, MissingAssetRequest> missingLookup =
@@ -303,6 +374,13 @@ ws ::= [ \t\n\r]*";
 
                     req.assetId = req.assetId.Trim();
                     req.category = AssetCategory.Normalize(req.category);
+
+                    // В режиме Minimum_3Layers не тратим время на генерацию отфильтрованных пропсов/частиц
+                    if (detailLevel == GraphicsDetailLevel.Minimum_3Layers && !activeAssetIds.Contains(req.assetId))
+                    {
+                        continue;
+                    }
+
                     if (catalogManager.HasAsset(req.assetId)) continue;
 
                     if (catalogManager.TryFindSimilarAssetForPrompt(
@@ -361,34 +439,36 @@ ws ::= [ \t\n\r]*";
                 }
             }
 
-            // 4. Пропсы (props) на плоскости X и Z
-            if (layout.props != null)
+            // 4. Пропсы (props) на плоскости X и Z с учётом GraphicsDetailLevel
+            for (int i = 0; i < selectedProps.Count; i++)
             {
-                for (int i = 0; i < layout.props.Count; i++)
-                {
-                    PropPlacementData prop = layout.props[i];
-                    if (prop == null || string.IsNullOrWhiteSpace(prop.assetId)) continue;
+                PropPlacementData prop = selectedProps[i];
+                if (prop == null || string.IsNullOrWhiteSpace(prop.assetId)) continue;
 
-                    prop.assetId = prop.assetId.Trim();
-                    if (catalogManager.HasAsset(prop.assetId))
+                prop.assetId = prop.assetId.Trim();
+                if (catalogManager.HasAsset(prop.assetId))
+                {
+                    SpawnProp(prop);
+                }
+                else if (TryResolveSimilarAssetId(prop.assetId, AssetCategory.Prop, reusedByTagLookup, out string matchedPropId))
+                {
+                    SpawnProp(new PropPlacementData
                     {
-                        SpawnProp(prop);
-                    }
-                    else if (TryResolveSimilarAssetId(prop.assetId, AssetCategory.Prop, reusedByTagLookup, out string matchedPropId))
+                        assetId = matchedPropId,
+                        posX = prop.posX,
+                        posZ = prop.posZ,
+                        scaleMultiplier = prop.scaleMultiplier
+                    });
+                }
+                else
+                {
+                    if (!_pendingPropsByAssetId.TryGetValue(prop.assetId, out List<PropPlacementData> list))
                     {
-                        prop.assetId = matchedPropId;
-                        SpawnProp(prop);
+                        list = new List<PropPlacementData>();
+                        _pendingPropsByAssetId[prop.assetId] = list;
                     }
-                    else
-                    {
-                        if (!_pendingPropsByAssetId.TryGetValue(prop.assetId, out List<PropPlacementData> list))
-                        {
-                            list = new List<PropPlacementData>();
-                            _pendingPropsByAssetId[prop.assetId] = list;
-                        }
-                        list.Add(prop);
-                        EnsureQueuedIfUnlisted(prop.assetId, AssetCategory.Prop, missingLookup);
-                    }
+                    list.Add(prop);
+                    EnsureQueuedIfUnlisted(prop.assetId, AssetCategory.Prop, missingLookup);
                 }
             }
 
@@ -581,20 +661,36 @@ ws ::= [ \t\n\r]*";
                 ? floorWorldSize.x / spriteWidth
                 : scaleY;
 
-            _wallRenderer.transform.localPosition = new Vector3(0f, 0f, wallPosZ);
+            _wallRenderer.transform.localPosition = Vector3.zero;
             _wallRenderer.transform.localScale = new Vector3(scaleX, scaleY, 1f);
         }
 
         private void SpawnProp(PropPlacementData placement)
         {
             if (placement == null || catalogManager == null) return;
+            if (detailLevel == GraphicsDetailLevel.Minimum_3Layers)
+            {
+                int maxProps = Mathf.Clamp(minimumModeMaxProps, 0, 2);
+                if (placement.posZ < 0f || _spawnedPropsThisScene >= maxProps)
+                {
+                    return;
+                }
+            }
+
             if (!catalogManager.TryGetAsset(placement.assetId, out AssetCatalogEntry entry)) return;
 
             Sprite propSprite = catalogManager.GetOrLoadSprite(placement.assetId);
             if (propSprite == null) return;
 
+            float minZ = detailLevel == GraphicsDetailLevel.Minimum_3Layers
+                ? Mathf.Max(0f, propBoundsZ.x)
+                : Mathf.Min(propBoundsZ.x, foregroundLayerBoundsZ.x);
+            float maxZ = Mathf.Max(minZ, propBoundsZ.y);
+
             float clampedX = Mathf.Clamp(placement.posX, propBoundsX.x, propBoundsX.y);
-            float clampedZ = Mathf.Clamp(placement.posZ, propBoundsZ.x, propBoundsZ.y);
+            float clampedZ = Mathf.Clamp(placement.posZ, minZ, maxZ);
+            bool isForegroundLayer = detailLevel == GraphicsDetailLevel.Ultra_7Layers && clampedZ < 0f;
+
             float multiplier = placement.scaleMultiplier > 0.05f ? placement.scaleMultiplier : 1f;
             float targetHeight = (entry.defaultScale > 0.05f ? entry.defaultScale : 1.5f) * multiplier;
 
@@ -602,7 +698,8 @@ ws ::= [ \t\n\r]*";
             float spriteWidthUnits = propSprite.rect.width / propSprite.pixelsPerUnit;
             float uniformScale = spriteHeightUnits > 0.001f ? targetHeight / spriteHeightUnits : 1f;
 
-            GameObject propGo = new GameObject($"Prop_{placement.assetId}");
+            string prefix = isForegroundLayer ? "ForegroundProp" : "Prop";
+            GameObject propGo = new GameObject($"{prefix}_{placement.assetId}");
             propGo.transform.SetParent(_propsRoot, false);
             propGo.transform.localPosition = new Vector3(clampedX, 0f, clampedZ);
             propGo.transform.localRotation = Quaternion.Euler(spriteTiltAngle, 0f, 0f);
@@ -614,7 +711,7 @@ ws ::= [ \t\n\r]*";
             {
                 sr.sharedMaterial = spriteMaterialOverride;
             }
-            // Чем ближе к камере (меньше Z), тем выше sortingOrder
+            // Чем ближе к камере (меньше Z), тем выше sortingOrder (передний план Z от -4 до -1 поверх игрока)
             sr.sortingOrder = Mathf.RoundToInt(-clampedZ * 100f);
 
             if (addBoxCollidersToProps)
@@ -622,7 +719,95 @@ ws ::= [ \t\n\r]*";
                 BoxCollider col = propGo.AddComponent<BoxCollider>();
                 col.center = new Vector3(0f, spriteHeightUnits * 0.5f, 0f);
                 col.size = new Vector3(spriteWidthUnits * 0.8f, spriteHeightUnits * 0.9f, 0.35f);
+                col.isTrigger = isForegroundLayer;
             }
+
+            _spawnedPropsThisScene++;
+        }
+
+        private List<PropPlacementData> SelectPropsForDetailLevel(List<PropPlacementData> sourceProps)
+        {
+            List<PropPlacementData> result = new List<PropPlacementData>();
+            if (sourceProps == null || sourceProps.Count == 0) return result;
+
+            if (detailLevel == GraphicsDetailLevel.Ultra_7Layers)
+            {
+                for (int i = 0; i < sourceProps.Count; i++)
+                {
+                    PropPlacementData prop = sourceProps[i];
+                    if (prop == null || string.IsNullOrWhiteSpace(prop.assetId)) continue;
+                    result.Add(prop);
+                }
+                return result;
+            }
+
+            // Minimum_3Layers: отсеиваем передний план (Z < 0) и эффекты частиц, оставляем не более 2 ключевых пропсов
+            List<(PropPlacementData prop, int index)> candidates = new List<(PropPlacementData prop, int index)>();
+            for (int i = 0; i < sourceProps.Count; i++)
+            {
+                PropPlacementData prop = sourceProps[i];
+                if (prop == null || string.IsNullOrWhiteSpace(prop.assetId)) continue;
+                if (prop.posZ < 0f) continue;
+                if (IsParticleLikeAssetId(prop.assetId)) continue;
+
+                candidates.Add((prop, i));
+            }
+
+            candidates.Sort((a, b) =>
+            {
+                float scaleA = a.prop.scaleMultiplier > 0.05f ? a.prop.scaleMultiplier : 1f;
+                float scaleB = b.prop.scaleMultiplier > 0.05f ? b.prop.scaleMultiplier : 1f;
+                int scaleCmp = scaleB.CompareTo(scaleA);
+                return scaleCmp != 0 ? scaleCmp : a.index.CompareTo(b.index);
+            });
+
+            int limit = Mathf.Clamp(minimumModeMaxProps, 0, 2);
+            int takeCount = Mathf.Min(limit, candidates.Count);
+            for (int i = 0; i < takeCount; i++)
+            {
+                result.Add(candidates[i].prop);
+            }
+
+            return result;
+        }
+
+        private static HashSet<string> CollectRequiredAssetIds(
+            string floorId,
+            string wallId,
+            List<PropPlacementData> props)
+        {
+            HashSet<string> ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(floorId))
+            {
+                ids.Add(floorId.Trim());
+            }
+            if (!string.IsNullOrWhiteSpace(wallId))
+            {
+                ids.Add(wallId.Trim());
+            }
+            if (props != null)
+            {
+                for (int i = 0; i < props.Count; i++)
+                {
+                    if (props[i] != null && !string.IsNullOrWhiteSpace(props[i].assetId))
+                    {
+                        ids.Add(props[i].assetId.Trim());
+                    }
+                }
+            }
+
+            return ids;
+        }
+
+        private static bool IsParticleLikeAssetId(string assetId)
+        {
+            if (string.IsNullOrWhiteSpace(assetId)) return false;
+            string lower = assetId.Trim().ToLowerInvariant();
+            return lower.StartsWith("particle_") ||
+                   lower.StartsWith("vfx_") ||
+                   lower.Contains("_particle") ||
+                   lower.Contains("_vfx");
         }
 
         #endregion
@@ -965,19 +1150,50 @@ ws ::= [ \t\n\r]*";
 
         #region Инициализация иерархии сцены и утилиты
 
+        private void EnsureAnchors()
+        {
+            if (floorAnchor == null)
+            {
+                GameObject floorAnchorGo = new GameObject("FloorAnchor");
+                floorAnchorGo.transform.SetParent(transform, false);
+                floorAnchorGo.transform.localPosition = new Vector3(0f, 0f, 0f);
+                floorAnchorGo.transform.localRotation = Quaternion.identity;
+                floorAnchorGo.transform.localScale = Vector3.one;
+                floorAnchor = floorAnchorGo.transform;
+            }
+
+            if (wallAnchor == null)
+            {
+                GameObject wallAnchorGo = new GameObject("WallAnchor");
+                wallAnchorGo.transform.SetParent(transform, false);
+                wallAnchorGo.transform.localPosition = new Vector3(0f, 0f, 8f);
+                wallAnchorGo.transform.localRotation = Quaternion.identity;
+                wallAnchorGo.transform.localScale = Vector3.one;
+                wallAnchor = wallAnchorGo.transform;
+            }
+
+            if (propsContainer == null)
+            {
+                GameObject propsGo = new GameObject("PropsContainer");
+                propsGo.transform.SetParent(transform, false);
+                propsGo.transform.localPosition = Vector3.zero;
+                propsGo.transform.localRotation = Quaternion.identity;
+                propsGo.transform.localScale = Vector3.one;
+                propsContainer = propsGo.transform;
+            }
+
+            _propsRoot = propsContainer;
+        }
+
         private void EnsureSceneHierarchy()
         {
-            if (sceneContainer == null)
-            {
-                GameObject containerGo = new GameObject("GeneratedScene25D");
-                sceneContainer = containerGo.transform;
-            }
+            EnsureAnchors();
 
             if (_floorRenderer == null)
             {
                 GameObject floorGo = GameObject.CreatePrimitive(PrimitiveType.Quad);
                 floorGo.name = "Floor";
-                floorGo.transform.SetParent(sceneContainer, false);
+                floorGo.transform.SetParent(floorAnchor, false);
                 floorGo.transform.localPosition = Vector3.zero;
                 floorGo.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
                 floorGo.transform.localScale = new Vector3(floorWorldSize.x, floorWorldSize.y, 1f);
@@ -1004,8 +1220,8 @@ ws ::= [ \t\n\r]*";
             if (_wallRenderer == null)
             {
                 GameObject wallGo = new GameObject("BackWall");
-                wallGo.transform.SetParent(sceneContainer, false);
-                wallGo.transform.localPosition = new Vector3(0f, 0f, wallPosZ);
+                wallGo.transform.SetParent(wallAnchor, false);
+                wallGo.transform.localPosition = Vector3.zero;
                 wallGo.transform.localRotation = Quaternion.identity;
 
                 _wallRenderer = wallGo.AddComponent<SpriteRenderer>();
@@ -1016,12 +1232,141 @@ ws ::= [ \t\n\r]*";
                 }
             }
 
-            if (_propsRoot == null)
+            _propsRoot = propsContainer;
+        }
+
+        private void ApplyGraphicsDetailEffects()
+        {
+            bool enableParticles = detailLevel == GraphicsDetailLevel.Ultra_7Layers;
+
+            if (enableParticles && createAmbientParticlesInUltra)
             {
-                GameObject propsGo = new GameObject("Props");
-                propsGo.transform.SetParent(sceneContainer, false);
-                _propsRoot = propsGo.transform;
+                EnsureAmbientParticles();
             }
+
+            if (_ambientParticles != null)
+            {
+                if (enableParticles && createAmbientParticlesInUltra)
+                {
+                    _ambientParticles.gameObject.SetActive(true);
+                    if (!_ambientParticles.isPlaying)
+                    {
+                        _ambientParticles.Play(true);
+                    }
+                }
+                else
+                {
+                    _ambientParticles.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    _ambientParticles.gameObject.SetActive(false);
+                }
+            }
+
+            if (ultraOnlyParticleObjects != null)
+            {
+                for (int i = 0; i < ultraOnlyParticleObjects.Length; i++)
+                {
+                    if (ultraOnlyParticleObjects[i] != null)
+                    {
+                        ultraOnlyParticleObjects[i].SetActive(enableParticles);
+                    }
+                }
+            }
+
+            ParticleSystem[] childParticles = GetComponentsInChildren<ParticleSystem>(true);
+            for (int i = 0; i < childParticles.Length; i++)
+            {
+                ParticleSystem ps = childParticles[i];
+                if (ps == null || ps == _ambientParticles) continue;
+
+                if (enableParticles)
+                {
+                    ps.gameObject.SetActive(true);
+                    if (!ps.isPlaying)
+                    {
+                        ps.Play(true);
+                    }
+                }
+                else
+                {
+                    ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    ps.gameObject.SetActive(false);
+                }
+            }
+        }
+
+        private void EnsureAmbientParticles()
+        {
+            if (_ambientParticles != null) return;
+
+            GameObject particleGo = new GameObject("AmbientDustParticles");
+            particleGo.transform.SetParent(transform, false);
+            particleGo.transform.localPosition = new Vector3(0f, 2.2f, 1.5f);
+
+            _ambientParticles = particleGo.AddComponent<ParticleSystem>();
+            ParticleSystem.MainModule main = _ambientParticles.main;
+            main.loop = true;
+            main.startLifetime = new ParticleSystem.MinMaxCurve(4f, 7f);
+            main.startSpeed = new ParticleSystem.MinMaxCurve(0.08f, 0.28f);
+            main.startSize = new ParticleSystem.MinMaxCurve(0.05f, 0.14f);
+            main.startColor = new Color(1f, 0.97f, 0.9f, 0.24f);
+            main.maxParticles = 80;
+            main.simulationSpace = ParticleSystemSimulationSpace.Local;
+
+            ParticleSystem.EmissionModule emission = _ambientParticles.emission;
+            emission.rateOverTime = 12f;
+
+            ParticleSystem.ShapeModule shape = _ambientParticles.shape;
+            shape.shapeType = ParticleSystemShapeType.Box;
+            float depth = Mathf.Max(4f, (wallAnchor != null ? wallAnchor.localPosition.z : wallPosZ) - foregroundLayerBoundsZ.x);
+            shape.scale = new Vector3(Mathf.Max(6f, floorWorldSize.x * 0.85f), 4f, depth);
+
+            ParticleSystemRenderer renderer = particleGo.GetComponent<ParticleSystemRenderer>();
+            renderer.sortingOrder = 500;
+
+            if (_runtimeParticleTexture == null)
+            {
+                _runtimeParticleTexture = CreateSoftCircleTexture(32);
+            }
+
+            if (_runtimeParticleMaterial == null)
+            {
+                Shader particleShader = Shader.Find("Sprites/Default")
+                                     ?? Shader.Find("Universal Render Pipeline/Particles/Unlit")
+                                     ?? Shader.Find("Particles/Standard Unlit");
+                _runtimeParticleMaterial = new Material(particleShader);
+                _runtimeParticleMaterial.mainTexture = _runtimeParticleTexture;
+            }
+
+            renderer.sharedMaterial = _runtimeParticleMaterial;
+        }
+
+        private static Texture2D CreateSoftCircleTexture(int size)
+        {
+            Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, mipChain: false)
+            {
+                name = "SoftDustParticle",
+                wrapMode = TextureWrapMode.Clamp
+            };
+
+            float half = (size - 1) * 0.5f;
+            Color32[] pixels = new Color32[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = (x - half) / half;
+                    float dy = (y - half) / half;
+                    float dist = Mathf.Sqrt(dx * dx + dy * dy);
+                    float alpha = Mathf.Clamp01(1f - dist);
+                    alpha *= alpha;
+                    byte a = (byte)Mathf.RoundToInt(alpha * 255f);
+                    pixels[y * size + x] = new Color32(255, 255, 255, a);
+                }
+            }
+
+            tex.SetPixels32(pixels);
+            tex.Apply();
+            return tex;
         }
 
         private void ClearDynamicPropsAndPending()
@@ -1029,6 +1374,7 @@ ws ::= [ \t\n\r]*";
             _pendingFloorId = null;
             _pendingWallId = null;
             _pendingPropsByAssetId.Clear();
+            _spawnedPropsThisScene = 0;
 
             if (_propsRoot == null) return;
             for (int i = _propsRoot.childCount - 1; i >= 0; i--)
