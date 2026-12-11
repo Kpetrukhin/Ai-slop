@@ -1,156 +1,106 @@
+using System.Collections;
 using UnityEngine;
 
 [RequireComponent(typeof(Camera))]
 public class SmoothCamera25D : MonoBehaviour
 {
-    [Header("Target & Follow")]
+    [Header("Цель и положение")]
     [SerializeField] private Transform target;
-    [SerializeField] private Vector3 offset = new Vector3(0f, 10f, -10f);
+    [SerializeField] private Vector3 offset = new Vector3(0f, 4f, -8f);
+    [SerializeField] private Vector3 cameraRotation = new Vector3(20f, 0f, 0f);
+
+    [Header("Плавность полёта (Чем больше — тем сильнее 'плывёт')")]
     [SerializeField] private float smoothTime = 0.25f;
 
-    [Header("Look-Ahead (X Axis)")]
-    [SerializeField] private float lookAheadDistance = 2.0f;
-    [SerializeField] private float lookAheadSmoothTime = 0.4f;
-    [SerializeField] private float moveThreshold = 0.05f;
+    [Header("Упреждение взгляда по оси X")]
+    [SerializeField] private float lookAheadDistance = 1.2f;
+    [SerializeField] private float lookAheadSmooth = 0.3f;
 
-    [Header("Zoom & Dialogue")]
-    [SerializeField] private float defaultOrthoSize = 6.0f;
+    [Header("Зум (Ходьба / Кино-диалог)")]
+    [SerializeField] private float defaultOrthoSize = 5f;
     [SerializeField] private float zoomSmoothTime = 0.35f;
 
-    private Camera _cam;
+    private Camera cam;
+    private Vector3 currentVelocity;
+    private float currentLookAheadX;
+    private float lookAheadVelocity;
+    private float lastTargetX;
 
-    // Внутренние переменные для SmoothDamp
-    private Vector3 _currentVelocity;
-    private float _currentLookAheadX;
-    private float _lookAheadVelocityX;
-    private float _zoomVelocity;
+    private float targetOrthoSize;
+    private float orthoVelocity;
+    private Transform dialogueSpeaker;
+    private bool isDialogueMode;
 
-    // Отслеживание позиции цели для расчёта скорости без зависимости от Rigidbody/CharacterController
-    private Vector3 _lastTargetPosition;
-    private bool _hasLastPosition;
-
-    // Состояние диалога
-    private bool _isDialogueActive;
-    private Transform _dialogueSpeaker;
-    private float _targetOrthoSize;
-
-    // Состояние тряски (Screen Shake)
-    private float _shakeTimer;
-    private float _shakeDuration;
-    private float _shakeMagnitude;
+    private Vector3 shakeOffset;
 
     private void Awake()
     {
-        _cam = GetComponent<Camera>();
-        _cam.orthographic = true;
-
-        _targetOrthoSize = defaultOrthoSize;
-        _cam.orthographicSize = defaultOrthoSize;
+        cam = GetComponent<Camera>();
+        cam.orthographic = true;
+        targetOrthoSize = defaultOrthoSize;
+        cam.orthographicSize = defaultOrthoSize;
+        transform.rotation = Quaternion.Euler(cameraRotation);
 
         if (target != null)
-        {
-            _lastTargetPosition = target.position;
-            _hasLastPosition = true;
-        }
+            lastTargetX = target.position.x;
     }
 
     private void LateUpdate()
     {
-        Transform activeTarget = (_isDialogueActive && _dialogueSpeaker != null) ? _dialogueSpeaker : target;
+        Transform activeTarget = (isDialogueMode && dialogueSpeaker != null) ? dialogueSpeaker : target;
         if (activeTarget == null) return;
 
-        float dt = Time.deltaTime;
-        if (dt <= 0f) return;
-
-        // 1. Расчёт упреждения (Look-Ahead) по оси X
-        float desiredLookAheadX = 0f;
-        if (!_isDialogueActive && _hasLastPosition)
+        // 1. Считаем упреждение взгляда (только в режиме обычной ходьбы)
+        float targetLookAhead = 0f;
+        if (!isDialogueMode)
         {
-            float velocityX = (activeTarget.position.x - _lastTargetPosition.x) / dt;
-            if (Mathf.Abs(velocityX) > moveThreshold)
+            float deltaX = activeTarget.position.x - lastTargetX;
+            if (Mathf.Abs(deltaX) > 0.001f)
             {
-                desiredLookAheadX = Mathf.Sign(velocityX) * lookAheadDistance;
+                targetLookAhead = Mathf.Sign(deltaX) * lookAheadDistance;
             }
+            lastTargetX = activeTarget.position.x;
         }
-        _lastTargetPosition = activeTarget.position;
-        _hasLastPosition = true;
 
-        _currentLookAheadX = Mathf.SmoothDamp(
-            _currentLookAheadX,
-            desiredLookAheadX,
-            ref _lookAheadVelocityX,
-            lookAheadSmoothTime
-        );
+        currentLookAheadX = Mathf.SmoothDamp(currentLookAheadX, targetLookAhead, ref lookAheadVelocity, lookAheadSmooth);
 
-        // 2. Расчёт целевой позиции с учётом смещения и упреждения
-        Vector3 desiredPosition = activeTarget.position + offset;
-        desiredPosition.x += _currentLookAheadX;
+        // 2. Плавное "плавающее" движение за целью по X, Y и Z
+        Vector3 desiredPosition = activeTarget.position + offset + new Vector3(currentLookAheadX, 0f, 0f);
+        Vector3 smoothedPosition = Vector3.SmoothDamp(transform.position - shakeOffset, desiredPosition, ref currentVelocity, smoothTime);
 
-        Vector3 smoothedPosition = Vector3.SmoothDamp(
-            transform.position,
-            desiredPosition,
-            ref _currentVelocity,
-            smoothTime
-        );
+        transform.position = smoothedPosition + shakeOffset;
 
-        // 3. Применение тряски (если активна)
-        if (_shakeTimer > 0f)
+        // 3. Плавный зум для кино-режима
+        cam.orthographicSize = Mathf.SmoothDamp(cam.orthographicSize, targetOrthoSize, ref orthoVelocity, zoomSmoothTime);
+    }
+
+    // Вызывается ИИ-Постановщиком при начале или конце диалога
+    public void SetDialogueMode(bool active, Transform speaker = null, float zoomSize = 2.8f)
+    {
+        isDialogueMode = active;
+        dialogueSpeaker = speaker;
+        targetOrthoSize = active ? zoomSize : defaultOrthoSize;
+    }
+
+    // Вызывается при скримерах, глитче или разрыве сюжетной линии
+    public void ShakeCamera(float duration = 0.4f, float magnitude = 0.25f)
+    {
+        StopAllCoroutines();
+        StartCoroutine(ShakeRoutine(duration, magnitude));
+    }
+
+    private IEnumerator ShakeRoutine(float duration, float magnitude)
+    {
+        float elapsed = 0f;
+        while (elapsed < duration)
         {
-            _shakeTimer -= dt;
-            float damper = Mathf.Clamp01(_shakeTimer / _shakeDuration); // Затухание к концу
-            Vector2 shakeOffset = Random.insideUnitCircle * (_shakeMagnitude * damper);
+            float x = Random.Range(-1f, 1f) * magnitude;
+            float y = Random.Range(-1f, 1f) * magnitude;
+            shakeOffset = new Vector3(x, y, 0f);
 
-            // Смещаем в локальных осях камеры (вправо/вверх), чтобы тряска читалась корректно под любым углом наклона
-            smoothedPosition += (transform.right * shakeOffset.x) + (transform.up * shakeOffset.y);
+            elapsed += Time.deltaTime;
+            yield return null;
         }
-
-        transform.position = smoothedPosition;
-
-        // 4. Плавное изменение зума (Orthographic Size)
-        if (!Mathf.Approximately(_cam.orthographicSize, _targetOrthoSize))
-        {
-            _cam.orthographicSize = Mathf.SmoothDamp(
-                _cam.orthographicSize,
-                _targetOrthoSize,
-                ref _zoomVelocity,
-                zoomSmoothTime
-            );
-        }
-    }
-
-    /// <summary>
-    /// Включает или выключает режим диалога с наездом камеры на говорящего.
-    /// </summary>
-    /// <param name="active">Активен ли диалог</param>
-    /// <param name="speaker">Трансформ говорящего персонажа (если null — фокус останется на игроке)</param>
-    /// <param name="zoomSize">Целевой orthographicSize при наезде (игнорируется при active == false)</param>
-    public void SetDialogueMode(bool active, Transform speaker = null, float zoomSize = 4.0f)
-    {
-        _isDialogueActive = active;
-        _dialogueSpeaker = active ? speaker : null;
-        _targetOrthoSize = active ? zoomSize : defaultOrthoSize;
-    }
-
-    /// <summary>
-    /// Запускает затухающую тряску камеры.
-    /// </summary>
-    /// <param name="duration">Длительность тряски в секундах</param>
-    /// <param name="magnitude">Амплитуда смещения в юнитах</param>
-    public void ShakeCamera(float duration, float magnitude)
-    {
-        if (duration <= 0f || magnitude <= 0f) return;
-
-        _shakeDuration = duration;
-        _shakeTimer = duration;
-        _shakeMagnitude = magnitude;
-    }
-
-    /// <summary>
-    /// Позволяет сменить основную цель камеры в рантайме (например, при переключении персонажей).
-    /// </summary>
-    public void SetTarget(Transform newTarget)
-    {
-        target = newTarget;
-        _hasLastPosition = false;
+        shakeOffset = Vector3.zero;
     }
 }
