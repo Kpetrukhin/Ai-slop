@@ -31,9 +31,11 @@ namespace GameAI.Core
         [SerializeField] private bool logRawResponses = false;
         [SerializeField] private bool logConstructedPrompts = false;
 
-        [Header("Anti-Loop Sampling Settings")]
+        [Header("Sampling & Creativity Settings")]
         [SerializeField] private bool overrideRepeatPenalty = true;
-        [SerializeField, Range(1.0f, 2.0f)] private float repeatPenalty = 1.2f;
+        [SerializeField, Range(0.0f, 2.0f)] private float temperature = 0.85f;
+        [SerializeField, Range(0.0f, 1.0f)] private float topP = 0.9f;
+        [SerializeField, Range(1.0f, 2.0f)] private float repeatPenalty = 1.18f;
         [SerializeField, Range(16, 512)] private int repeatLastN = 128;
 
         // События-хуки для ИИ №3 (Художник): блокируют текстовую очередь на время генерации картинок
@@ -66,6 +68,8 @@ namespace GameAI.Core
         {
             if (llmAgent == null || !overrideRepeatPenalty) return;
 
+            llmAgent.temperature = temperature;
+            llmAgent.topP = topP;
             llmAgent.repeatPenalty = customRepeatPenalty ?? repeatPenalty;
             llmAgent.repeatLastN = repeatLastN;
         }
@@ -82,22 +86,15 @@ namespace GameAI.Core
             StringBuilder promptBuilder = new StringBuilder();
 
             promptBuilder.AppendLine(
-                "Ты — Сценарист и Режиссёр-постановщик интерактивной игры от первого лица. " +
-                "Продвинь сюжет вперёд на один шаг и верни ТОЛЬКО валидный JSON строго со следующими полями:\n" +
-                "- dialogueText (1–3 предложения): РАЗДЕЛЕНИЕ РОЛЕЙ — основной текст сцены (dialogueText / beats) описывает исключительно обстановку, окружение и действия или слова других персонажей со стороны (что произошло, изменилось или что сделал/ответил NPC ПОСЛЕ выбора игрока). Не описывай здесь будущие действия игрока. " +
-                "СТРОГИЙ ЗАПРЕТ НА КОПИПАСТ: категорически запрещено дословно повторять или перефразировать текст выбора игрока внутри dialogueText!\n" +
-                "- speakerName: имя говорящего персонажа или \"Рассказчик\".\n" +
-                "- emotion: neutral, angry, sad, scared или happy.\n" +
-                "- durationTicks: целое число от 30 до 70 (10 тиков = 1 сек).\n" +
+                "Ты — сценарист интерактивного триллера от 1-го лица. Верни ТОЛЬКО валидный JSON:\n" +
+                "- dialogueText: 1–3 живых предложения о том, что произошло вокруг и что сказали/сделали другие персонажи после шага игрока (без повтора его реплики).\n" +
+                "- speakerName: имя говорящего или \"Рассказчик\".\n" +
+                "- emotion: neutral | angry | sad | scared | happy.\n" +
+                "- durationTicks: целое 30–70.\n" +
                 "- headTilt: число от -30 до 30.\n" +
-                "- isShaking, showMuteSign, zoomDialogue, cameraShake, worldShiftApocalypse, glitchBreak: true или false.\n" +
-                "- artTags: массив ровно из 3 коротких тегов на английском для кадра.\n" +
-                "- choiceLeft и choiceRight: каждый — объект {\"text\": \"короткое действие или реплика Главного Героя\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"}.\n" +
-                "ЖЁСТКИЕ ПРАВИЛА ДЛЯ КНОПОК ВЫБОРА (choiceLeft и choiceRight):\n" +
-                "1) ЗАКРЕПЛЕНИЕ РОЛИ ИГРОКА (1-Е ЛИЦО): оба варианта выбора (choiceLeft и choiceRight) — это ИСКЛЮЧИТЕЛЬНО действия или реплики самого Главного Героя (игрока) от первого лица как реакция на сцену (например: \"Сказать ей...\", \"Подойти к окну\", \"Налить себе чай\", \"Осмотреть внедорожник через бинокль\").\n" +
-                "2) КАТЕГОРИЧЕСКИЙ ЗАПРЕТ: категорически запрещено генерировать в choiceLeft и choiceRight действия, мысли или решения от лица других персонажей (например, Ани или любых NPC). Кнопки выбора передают только реакцию игрока на обстановку и действия/слова других персонажей.\n" +
-                "3) Это два НОВЫХ, разных и контрастных варианта реакции игрока (не длиннее 7–9 слов каждый).\n" +
-                "4) СТРОГИЙ ЗАПРЕТ: текст choiceLeft.text и choiceRight.text не должен совпадать с dialogueText, повторять прошлый выбор игрока или дублировать друг друга."
+                "- isShaking, showMuteSign, zoomDialogue, cameraShake, worldShiftApocalypse, glitchBreak: true | false.\n" +
+                "- artTags: 3 коротких тега на английском для кадра.\n" +
+                "- choiceLeft, choiceRight: {\"text\": \"...\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"} — 2 коротких (до 7 слов), контрастных действия или реплики самого игрока от 1-го лица (инфинитив: \"Спросить Аню...\", \"Выглянуть в окно\", \"Схватить ключи\"). Запрещено писать действия за других персонажей и повторять dialogueText."
             );
 
             if (storyPresetManager != null && !string.IsNullOrWhiteSpace(storyPresetManager.customSettingPrompt))
@@ -136,8 +133,7 @@ namespace GameAI.Core
                 Debug.LogWarning("[AIAgentDispatcher] Обнаружен копипаст/зацикливание текста у LLM. Перегенерирую ответ с усиленным repeatPenalty...");
                 string retryPrompt =
                     $"{userPrompt}\n\n" +
-                    "[КРИТИЧЕСКАЯ ОШИБКА ПРЕДЫДУЩЕЙ ПОПЫТКИ]: Ты дословно скопировал текст выбора игрока или текст сцены в кнопки. " +
-                    "Напиши СОВЕРШЕННО НОВУЮ реакцию мира/других персонажей в dialogueText и два НОВЫХ коротких действия или реплики самого Главного Героя от 1-го лица (до 7 слов, без действий других персонажей) в choiceLeft и choiceRight!";
+                    "[ПОВТОР — ОШИБКА]: Не копируй текст игрока или сцены! Напиши новую живую реакцию мира/NPC в dialogueText и 2 новых действия игрока от 1-го лица (инфинитив, до 7 слов, без действий за других персонажей) в choiceLeft и choiceRight.";
 
                 float boostedPenalty = Mathf.Clamp(repeatPenalty + 0.12f, 1.2f, 1.45f);
                 string retryJson = await EnqueueLLMRequestAsync(systemPrompt, retryPrompt, AIGrammars.SceneDirectorGbnf, boostedPenalty);
@@ -173,13 +169,10 @@ namespace GameAI.Core
             };
 
             string systemPrompt =
-                $"Ты — персонаж {npcName}. Твои знания строго ограничены этим контекстом: [{narrowKnowledgeContext}]. " +
-                $"Не выдумывай факты вне контекста. Текущее состояние: {stateInstruction} " +
-                $"Уровень доверия к игроку: {familiarityScore} из 100. " +
-                "Сформируй ответ, мимику и 2 варианта реакции Главного Героя (игрока) в JSON. " +
-                "РАЗДЕЛЕНИЕ РОЛЕЙ И 1-Е ЛИЦО: dialogueText — это твоя реакция и слова/действия персонажа со стороны (не повторяй реплику игрока дословно). " +
-                "choiceLeft и choiceRight — это ИСКЛЮЧИТЕЛЬНО действия или реплики самого Главного Героя от первого лица в ответ на сцену (например: \"Сказать ей...\", \"Подойти к окну\", \"Налить себе чай\"); категорически запрещено генерировать в них действия от лица других персонажей (например, Ани). " +
-                "Оба варианта должны быть короткими (до 7–9 слов) и не совпадать с dialogueText.";
+                $"Ты — {npcName} в интерактивном триллере. Знаешь только: [{narrowKnowledgeContext}]. " +
+                $"Состояние: {stateInstruction} Доверие: {familiarityScore}/100. Верни ТОЛЬКО JSON.\n" +
+                "- dialogueText: 1–3 живые фразы твоего ответа и реакции без повтора слов игрока.\n" +
+                "- choiceLeft, choiceRight: 2 коротких (до 7 слов), контрастных действия или реплики самого игрока от 1-го лица (инфинитив: \"Спросить Аню...\", \"Выглянуть в окно\"). Запрещено писать действия за других персонажей.";
 
             string userPrompt = $"Игрок говорит тебе: \"{playerInput}\"";
 
