@@ -63,13 +63,14 @@ root ::= ""{"" ws
   ""\""worldShiftApocalypse\"":"" ws boolean "","" ws
   ""\""glitchBreak\"":"" ws boolean "","" ws
   ""\""choiceLeft\"":"" ws choiceobj "","" ws
-  ""\""choiceRight\"":"" ws choiceobj ws
-  ""\""durationTicks\"":"" ws number "","" ws
+  ""\""choiceRight\"":"" ws choiceobj "","" ws
+  ""\""durationTicks\"":"" ws integer ws
 ""}""
 
 choiceobj ::= ""{"" ws ""\""text\"":"" ws string "","" ws ""\""tone\"":"" ws toneenum ws ""}""
 toneenum ::= ""\""aggressive\"""" | ""\""kind\"""" | ""\""neutral\""""
 string ::= ""\"""" ([^""\\\x7F\x00-\x1F] | ""\\"" ([""\\/bfnrt] | ""u"" [0-9a-fA-F]{4}))* ""\""""
+integer ::= [0-9]+
 number ::= ""-""? ([0-9] | [1-9] [0-9]*) (""."" [0-9]+)?
 boolean ::= ""true"" | ""false""
 stringlist ::= ""["" ws (string ("","" ws string)*)? ws ""]""

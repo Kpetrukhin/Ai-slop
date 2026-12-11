@@ -13,6 +13,7 @@ namespace GameAI.UI
 
         [Header("Typewriter & Audio Settings")]
         [SerializeField] private float baseCharsPerSecond = 35f;
+        [SerializeField] private float quickTapMaxDuration = 0.2f;
         [SerializeField] private AudioSource blipAudioSource;
         [SerializeField] private AudioClip blipClip;
         [SerializeField] private Vector2 pitchRange = new Vector2(0.92f, 1.08f);
@@ -25,10 +26,13 @@ namespace GameAI.UI
         private float _charTimer;
         private int _totalVisibleChars;
         private int _currentVisibleChars;
+        private int _nonSpaceCharsRevealed;
+        private bool _pressStartedDuringTyping;
+        private float _holdDuration;
 
         private void Update()
         {
-            UpdateSpeedMultiplier();
+            UpdateInputAndSpeed();
 
             if (!IsTyping) return;
 
@@ -45,26 +49,109 @@ namespace GameAI.UI
                     dialogueText.maxVisibleCharacters = _currentVisibleChars;
                 }
 
-                // Звуковой "блип" на каждую 2-ю букву (пропускаем пробелы)
-                if (_currentVisibleChars > prevChars && _currentVisibleChars % 2 == 0)
-                {
-                    PlayBlipSound();
-                }
+                PlayBlipForNewlyRevealedChars(prevChars, _currentVisibleChars);
 
                 if (_currentVisibleChars >= _totalVisibleChars)
                 {
                     IsTyping = false;
+                    _pressStartedDuringTyping = false;
                     OnTypingCompleted?.Invoke();
                 }
             }
         }
 
-        private void UpdateSpeedMultiplier()
+        private void UpdateInputAndSpeed()
         {
-            bool spaceHeld = Keyboard.current != null && Keyboard.current.spaceKey.isPressed;
-            bool mouseHeld = Mouse.current != null && Mouse.current.leftButton.isPressed;
+            bool pointerJustPressed = (Mouse.current != null && Mouse.current.leftButton.wasPressedThisFrame) ||
+                                      HasAnyTouchStartedThisFrame();
 
-            SpeedMultiplier = (spaceHeld || mouseHeld) ? 2f : 1f;
+            bool isHolding = IsFastForwardHeld();
+            SpeedMultiplier = isHolding ? 2f : 1f;
+
+            if (!IsTyping)
+            {
+                _pressStartedDuringTyping = false;
+                _holdDuration = 0f;
+                return;
+            }
+
+            if (pointerJustPressed)
+            {
+                _pressStartedDuringTyping = true;
+                _holdDuration = 0f;
+            }
+            else if (_pressStartedDuringTyping)
+            {
+                if (isHolding)
+                {
+                    _holdDuration += Time.unscaledDeltaTime;
+                }
+                else
+                {
+                    if (_holdDuration <= quickTapMaxDuration)
+                    {
+                        SkipToFullText();
+                    }
+                    _pressStartedDuringTyping = false;
+                    _holdDuration = 0f;
+                }
+            }
+        }
+
+        private static bool IsFastForwardHeld()
+        {
+            if (Keyboard.current != null && Keyboard.current.spaceKey.isPressed)
+                return true;
+
+            if (Mouse.current != null && Mouse.current.leftButton.isPressed)
+                return true;
+
+            if (Touchscreen.current != null)
+            {
+                var touches = Touchscreen.current.touches;
+                for (int i = 0; i < touches.Count; i++)
+                {
+                    if (touches[i].press.isPressed)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasAnyTouchStartedThisFrame()
+        {
+            if (Touchscreen.current == null) return false;
+
+            var touches = Touchscreen.current.touches;
+            for (int i = 0; i < touches.Count; i++)
+            {
+                if (touches[i].press.wasPressedThisFrame)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private void PlayBlipForNewlyRevealedChars(int prevChars, int currentChars)
+        {
+            if (dialogueText == null || dialogueText.textInfo == null) return;
+
+            int charInfoLength = dialogueText.textInfo.characterInfo.Length;
+            int maxIndex = Mathf.Min(currentChars, dialogueText.textInfo.characterCount, charInfoLength);
+
+            for (int i = prevChars; i < maxIndex; i++)
+            {
+                char c = dialogueText.textInfo.characterInfo[i].character;
+                if (!char.IsWhiteSpace(c))
+                {
+                    _nonSpaceCharsRevealed++;
+                    if (_nonSpaceCharsRevealed % 2 == 0)
+                    {
+                        PlayBlipSound();
+                    }
+                }
+            }
         }
 
         public void ShowDialogue(string speaker, string text)
@@ -84,8 +171,16 @@ namespace GameAI.UI
                 _currentVisibleChars = 0;
                 dialogueText.maxVisibleCharacters = 0;
             }
+            else
+            {
+                _totalVisibleChars = 0;
+                _currentVisibleChars = 0;
+            }
 
             _charTimer = 0f;
+            _nonSpaceCharsRevealed = 0;
+            _pressStartedDuringTyping = false;
+            _holdDuration = 0f;
             IsTyping = _totalVisibleChars > 0;
 
             if (!IsTyping)
@@ -105,7 +200,15 @@ namespace GameAI.UI
             }
 
             IsTyping = false;
+            _pressStartedDuringTyping = false;
             OnTypingCompleted?.Invoke();
+        }
+
+        public void HideDialogue()
+        {
+            IsTyping = false;
+            _pressStartedDuringTyping = false;
+            gameObject.SetActive(false);
         }
 
         private void PlayBlipSound()
