@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -63,7 +64,6 @@ namespace GameAI.Gameplay
             }
 
             _storyHistory.Clear();
-            AppendHistory(startingSceneContext);
 
             Invoke(nameof(BeginFirstScene), 0.8f);
         }
@@ -195,20 +195,141 @@ namespace GameAI.Gameplay
             }
         }
 
-        private void AppendHistory(string entry)
+        private void AppendHistory(SceneDirectorResponse completedScene, string chosenAction)
         {
-            if (string.IsNullOrWhiteSpace(entry)) return;
+            if (completedScene == null && string.IsNullOrWhiteSpace(chosenAction)) return;
 
-            _storyHistory.Enqueue(entry.Trim());
-            while (_storyHistory.Count > Mathf.Max(1, maxHistoryEntries))
+            string briefOutcome = completedScene != null
+                ? FormatSceneSummary(completedScene)
+                : string.Empty;
+            string briefAction = CompressToSentences(chosenAction, 1, 90);
+
+            string summaryEntry;
+            if (!string.IsNullOrEmpty(briefOutcome) && !string.IsNullOrEmpty(briefAction))
+            {
+                summaryEntry = $"{briefOutcome} Игрок решил: {briefAction}.";
+            }
+            else if (!string.IsNullOrEmpty(briefOutcome))
+            {
+                summaryEntry = briefOutcome;
+            }
+            else
+            {
+                summaryEntry = $"Игрок решил: {briefAction}.";
+            }
+
+            _storyHistory.Enqueue(summaryEntry);
+
+            int windowLimit = Mathf.Clamp(maxHistoryEntries, 2, 3);
+            while (_storyHistory.Count > windowLimit)
             {
                 _storyHistory.Dequeue();
             }
         }
 
-        private string BuildStoryContext()
+        private string BuildStoryContext(SceneDirectorResponse activeScene = null)
         {
-            return string.Join("\n", _storyHistory);
+            StringBuilder sb = new StringBuilder(512);
+
+            if (!string.IsNullOrWhiteSpace(startingSceneContext))
+            {
+                sb.Append("Стартовый сеттинг: ");
+                sb.AppendLine(CompressToSentences(startingSceneContext, 2, 220));
+            }
+
+            int windowLimit = Mathf.Clamp(maxHistoryEntries, 2, 3);
+            bool hasActiveScene = activeScene != null && !string.IsNullOrWhiteSpace(activeScene.dialogueText);
+            int maxPastEvents = hasActiveScene ? Mathf.Max(1, windowLimit - 1) : windowLimit;
+
+            string[] pastEvents = _storyHistory.ToArray();
+            int startIndex = Mathf.Max(0, pastEvents.Length - maxPastEvents);
+
+            if (startIndex < pastEvents.Length || hasActiveScene)
+            {
+                sb.AppendLine("Последние ключевые события:");
+                int stepNumber = 1;
+
+                for (int i = startIndex; i < pastEvents.Length; i++)
+                {
+                    sb.Append(stepNumber++);
+                    sb.Append(". ");
+                    sb.AppendLine(pastEvents[i]);
+                }
+
+                if (hasActiveScene)
+                {
+                    sb.Append(stepNumber);
+                    sb.Append(". Сейчас: ");
+                    sb.AppendLine(FormatSceneSummary(activeScene));
+                }
+            }
+
+            return sb.ToString().Trim();
+        }
+
+        private static string FormatSceneSummary(SceneDirectorResponse scene)
+        {
+            if (scene == null || string.IsNullOrWhiteSpace(scene.dialogueText))
+            {
+                return string.Empty;
+            }
+
+            string speaker = string.IsNullOrWhiteSpace(scene.speakerName) ? "Сцена" : scene.speakerName.Trim();
+            string briefText = CompressToSentences(scene.dialogueText, 2, 160);
+            return $"{speaker}: {briefText}";
+        }
+
+        private static string CompressToSentences(string rawText, int maxSentences, int maxChars)
+        {
+            if (string.IsNullOrWhiteSpace(rawText)) return string.Empty;
+
+            // Убираем переносы строк и лишние пробелы
+            string normalized = rawText
+                .Replace("\r", " ")
+                .Replace("\n", " ")
+                .Replace("\t", " ")
+                .Trim();
+
+            while (normalized.Contains("  "))
+            {
+                normalized = normalized.Replace("  ", " ");
+            }
+
+            // Оставляем не более 1–2 предложений
+            int sentenceCount = 0;
+            int cutIndex = normalized.Length;
+
+            for (int i = 0; i < normalized.Length; i++)
+            {
+                char c = normalized[i];
+                if (c == '.' || c == '!' || c == '?' || c == '…')
+                {
+                    // Пропускаем подряд идущие знаки (например, "..." или "?!")
+                    while (i + 1 < normalized.Length &&
+                           (normalized[i + 1] == '.' || normalized[i + 1] == '!' || normalized[i + 1] == '?' || normalized[i + 1] == '…'))
+                    {
+                        i++;
+                    }
+
+                    sentenceCount++;
+                    if (sentenceCount >= maxSentences)
+                    {
+                        cutIndex = i + 1;
+                        break;
+                    }
+                }
+            }
+
+            string result = normalized.Substring(0, cutIndex).Trim();
+
+            if (result.Length > maxChars)
+            {
+                int safeCut = result.LastIndexOf(' ', maxChars);
+                if (safeCut < maxChars / 2) safeCut = maxChars;
+                result = result.Substring(0, safeCut).TrimEnd(',', ';', ':', '-', ' ') + "...";
+            }
+
+            return result;
         }
 
         #region Lookahead Pre-Generation
@@ -227,7 +348,7 @@ namespace GameAI.Gameplay
 
         private async Task PreGenerateBranchesAsync(SceneDirectorResponse baseScene, CancellationToken token)
         {
-            string baseStory = $"{BuildStoryContext()}\n{baseScene.speakerName}: {baseScene.dialogueText}";
+            string baseStory = BuildStoryContext(baseScene);
 
             // 1. Предгенерируем левую ветку (очередь в AIAgentDispatcher защитит модель от перегрузки)
             if (baseScene.choiceLeft != null && !string.IsNullOrWhiteSpace(baseScene.choiceLeft.text))
@@ -296,19 +417,10 @@ namespace GameAI.Gameplay
             // Отменяем запуск невыбранной фоновой ветки, но если выбранная ветка уже в работе — дожидаемся её
             CancelLookahead();
 
-            if (_currentScene != null)
-            {
-                AppendHistory($"{_currentScene.speakerName}: {_currentScene.dialogueText}\nИгрок: {chosenActionText}");
-            }
-
-            if (storyPresetManager != null)
-            {
-                storyPresetManager.RecordChoice(chosenActionText);
-            }
-
-            // 1. Если Lookahead уже успел завершить эту ветку — запускаем мгновенно
+            // 1. Если Lookahead уже успел завершить эту ветку — фиксируем выбор и запускаем мгновенно
             if (preGeneratedBranch != null && !string.IsNullOrEmpty(preGeneratedBranch.dialogueText))
             {
+                RecordStepHistory(chosenActionText);
                 PlayScene(preGeneratedBranch);
                 return;
             }
@@ -322,19 +434,21 @@ namespace GameAI.Gameplay
                 SceneDirectorResponse awaitedBranch = await inFlightBranchTask;
                 if (awaitedBranch != null && !string.IsNullOrEmpty(awaitedBranch.dialogueText))
                 {
+                    RecordStepHistory(chosenActionText);
                     PlayScene(awaitedBranch);
                     return;
                 }
             }
 
-            // 3. Если генерация выбранной ветки ещё не начиналась — запрашиваем напрямую
+            // 3. Если генерация выбранной ветки ещё не начиналась — запрашиваем напрямую без дублирования chosenActionText в контексте
             SceneDirectorResponse nextScene = await aiDispatcher.RequestNarrativeAndScene(
-                BuildStoryContext(),
+                BuildStoryContext(_currentScene),
                 chosenActionText
             );
 
             if (nextScene != null && !string.IsNullOrEmpty(nextScene.dialogueText))
             {
+                RecordStepHistory(chosenActionText);
                 PlayScene(nextScene);
             }
             else
@@ -342,6 +456,16 @@ namespace GameAI.Gameplay
                 _isTransitioning = false;
                 if (dialogueBox != null) dialogueBox.ShowDialogue("Система", "Не удалось получить продолжение. Выбери действие снова.");
                 ShowCurrentChoices();
+            }
+        }
+
+        private void RecordStepHistory(string chosenActionText)
+        {
+            AppendHistory(_currentScene, chosenActionText);
+
+            if (storyPresetManager != null)
+            {
+                storyPresetManager.RecordChoice(chosenActionText);
             }
         }
 
@@ -356,11 +480,7 @@ namespace GameAI.Gameplay
             if (choiceCrosshair != null) choiceCrosshair.HideChoices();
             if (dialogueBox != null) dialogueBox.ShowDialogue("Судьба", "Оцениваю реальность твоего плана...");
 
-            string situationContext = BuildStoryContext();
-            if (_currentScene != null)
-            {
-                situationContext = $"{situationContext}\n{_currentScene.speakerName}: {_currentScene.dialogueText}";
-            }
+            string situationContext = BuildStoryContext(_currentScene);
 
             RealityCheckResponse check = await aiDispatcher.EvaluateCustomPlan(
                 situationContext,
@@ -409,18 +529,8 @@ namespace GameAI.Gameplay
 
         private async Task ExecuteCustomStoryActionAsync(string rawPlayerAction, string promptAction)
         {
-            if (_currentScene != null)
-            {
-                AppendHistory($"{_currentScene.speakerName}: {_currentScene.dialogueText}\nСвоё действие игрока: {rawPlayerAction}");
-            }
-
-            if (storyPresetManager != null)
-            {
-                storyPresetManager.RecordChoice(rawPlayerAction);
-            }
-
             SceneDirectorResponse customBranch = await aiDispatcher.RequestNarrativeAndScene(
-                BuildStoryContext(),
+                BuildStoryContext(_currentScene),
                 promptAction
             );
 
@@ -428,6 +538,7 @@ namespace GameAI.Gameplay
 
             if (customBranch != null && !string.IsNullOrEmpty(customBranch.dialogueText))
             {
+                RecordStepHistory(rawPlayerAction);
                 PlayScene(customBranch);
             }
             else

@@ -31,6 +31,11 @@ namespace GameAI.Core
         [SerializeField] private bool logRawResponses = false;
         [SerializeField] private bool logConstructedPrompts = false;
 
+        [Header("Anti-Loop Sampling Settings")]
+        [SerializeField] private bool overrideRepeatPenalty = true;
+        [SerializeField, Range(1.0f, 2.0f)] private float repeatPenalty = 1.2f;
+        [SerializeField, Range(16, 512)] private int repeatLastN = 128;
+
         // События-хуки для ИИ №3 (Художник): блокируют текстовую очередь на время генерации картинок
         public event Action<string[]> OnBeforeImageGeneration;
         public event Action OnAfterImageGeneration;
@@ -48,6 +53,8 @@ namespace GameAI.Core
             }
             Instance = this;
             DontDestroyOnLoad(gameObject);
+
+            ApplySamplingOverrides();
         }
 
         private void OnDestroy()
@@ -55,26 +62,41 @@ namespace GameAI.Core
             _executionLock?.Dispose();
         }
 
+        private void ApplySamplingOverrides(float? customRepeatPenalty = null)
+        {
+            if (llmAgent == null || !overrideRepeatPenalty) return;
+
+            llmAgent.repeatPenalty = customRepeatPenalty ?? repeatPenalty;
+            llmAgent.repeatLastN = repeatLastN;
+        }
+
         #region Public API: 4 Текстовые Роли
 
         /// <summary>
         /// Роли ИИ №1 (Сценарист) + ИИ №5 (Постановщик).
         /// Автоматически подмешивает системный контекст и сеттинг истории.
+        /// Не накапливает историю сырых JSON-ответов в LLMAgent: использует внешнее скользящее окно.
         /// </summary>
         public async Task<SceneDirectorResponse> RequestNarrativeAndScene(string sceneContext, string playerLastAction)
         {
             StringBuilder promptBuilder = new StringBuilder();
 
             promptBuilder.AppendLine(
-              "Ты — Сценарист и Режиссер-постановщик интерактивной игры. " +
-              "Продвинь сюжет на основе контекста и верни JSON строго со следующими полями: " +
-              "dialogueText (реплика персонажа или описание сцены), speakerName (имя говорящего), " +
-              "emotion (neutral, angry, sad, scared, happy), durationTicks (длительность чтения в тиках от 30 до 70, где 10 тиков = 1 сек), " +
-              "headTilt (от -30 до 30), isShaking (bool), showMuteSign (bool), " +
-              "artTags (ровно 3 тега на английском для генерации кадра), " +
-              "zoomDialogue (bool), cameraShake (bool), worldShiftApocalypse (bool), glitchBreak (bool), " +
-              "choiceLeft и choiceRight — каждый является объектом {\"text\": \"короткое действие\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"}."
-          );
+                "Ты — Сценарист и Режиссёр-постановщик интерактивной игры. " +
+                "Продвинь сюжет вперёд на один шаг и верни ТОЛЬКО валидный JSON строго со следующими полями:\n" +
+                "- dialogueText (1–3 предложения): описание РЕАКЦИИ мира, окружения и других персонажей на поступок игрока — что произошло, изменилось или что ответил NPC ПОСЛЕ выбора игрока. " +
+                "СТРОГИЙ ЗАПРЕТ НА КОПИПАСТ: категорически запрещено дословно повторять или перефразировать текст выбора игрока внутри dialogueText!\n" +
+                "- speakerName: имя говорящего персонажа или \"Рассказчик\".\n" +
+                "- emotion: neutral, angry, sad, scared или happy.\n" +
+                "- durationTicks: целое число от 30 до 70 (10 тиков = 1 сек).\n" +
+                "- headTilt: число от -30 до 30.\n" +
+                "- isShaking, showMuteSign, zoomDialogue, cameraShake, worldShiftApocalypse, glitchBreak: true или false.\n" +
+                "- artTags: массив ровно из 3 коротких тегов на английском для кадра.\n" +
+                "- choiceLeft и choiceRight: каждый — объект {\"text\": \"короткое действие\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"}.\n" +
+                "ЖЁСТКИЕ ПРАВИЛА ДЛЯ КНОПОК ВЫБОРА (choiceLeft и choiceRight):\n" +
+                "1) Это два НОВЫХ, разных и контрастных варианта следующего действия игрока (не длиннее 7–9 слов каждый, например: \"Осмотреть внедорожник через бинокль\").\n" +
+                "2) СТРОГИЙ ЗАПРЕТ: текст choiceLeft.text и choiceRight.text не должен совпадать с dialogueText, повторять прошлый выбор игрока или дублировать друг друга."
+            );
 
             if (storyPresetManager != null && !string.IsNullOrWhiteSpace(storyPresetManager.customSettingPrompt))
             {
@@ -91,15 +113,39 @@ namespace GameAI.Core
             }
 
             string systemPrompt = promptBuilder.ToString();
-            string userPrompt = $"Контекст сцены: {sceneContext}\nПоследнее действие игрока: {playerLastAction}";
+            string cleanContext = string.IsNullOrWhiteSpace(sceneContext) ? "Начало истории." : sceneContext.Trim();
+            string cleanAction = string.IsNullOrWhiteSpace(playerLastAction) ? "Осмотреться вокруг." : playerLastAction.Trim();
+
+            string userPrompt =
+                $"[КОНТЕКСТ И ИСТОРИЯ]:\n{cleanContext}\n\n" +
+                $"[ТЕКУЩИЙ ВЫБОР ИГРОКА — ОПИШИ РЕАКЦИЮ МИРА НА НЕГО, НЕ КОПИРУЙ ЕГО В ОТВЕТ]:\n{cleanAction}";
 
             if (logConstructedPrompts)
             {
-                Debug.Log($"[AIAgentDispatcher] SceneDirector SystemPrompt:\n{systemPrompt}");
+                Debug.Log($"[AIAgentDispatcher] SceneDirector SystemPrompt:\n{systemPrompt}\n\nUserPrompt:\n{userPrompt}");
             }
 
             string rawJson = await EnqueueLLMRequestAsync(systemPrompt, userPrompt, AIGrammars.SceneDirectorGbnf);
             SceneDirectorResponse response = ParseJsonSafe<SceneDirectorResponse>(rawJson);
+
+            // Страховка для малых моделей (Qwen 2.5 3B): если модель всё же скопировала выбор в dialogueText или кнопки — 1 повторная генерация с усиленным штрафом
+            if (IsTextLooping(response, cleanAction))
+            {
+                Debug.LogWarning("[AIAgentDispatcher] Обнаружен копипаст/зацикливание текста у LLM. Перегенерирую ответ с усиленным repeatPenalty...");
+                string retryPrompt =
+                    $"{userPrompt}\n\n" +
+                    "[КРИТИЧЕСКАЯ ОШИБКА ПРЕДЫДУЩЕЙ ПОПЫТКИ]: Ты дословно скопировал текст выбора игрока или текст сцены в кнопки. " +
+                    "Напиши СОВЕРШЕННО НОВУЮ реакцию мира в dialogueText и два НОВЫХ коротких действия (до 7 слов) в choiceLeft и choiceRight!";
+
+                float boostedPenalty = Mathf.Clamp(repeatPenalty + 0.12f, 1.2f, 1.45f);
+                string retryJson = await EnqueueLLMRequestAsync(systemPrompt, retryPrompt, AIGrammars.SceneDirectorGbnf, boostedPenalty);
+                SceneDirectorResponse retryResponse = ParseJsonSafe<SceneDirectorResponse>(retryJson);
+
+                if (retryResponse != null && !string.IsNullOrWhiteSpace(retryResponse.dialogueText))
+                {
+                    response = retryResponse;
+                }
+            }
 
             if (response != null && response.artTags != null && response.artTags.Length > 0)
             {
@@ -128,13 +174,16 @@ namespace GameAI.Core
                 $"Ты — персонаж {npcName}. Твои знания строго ограничены этим контекстом: [{narrowKnowledgeContext}]. " +
                 $"Не выдумывай факты вне контекста. Текущее состояние: {stateInstruction} " +
                 $"Уровень доверия к игроку: {familiarityScore} из 100. " +
-                "Сформируй ответ, мимику и 2 варианта ответа игрока в JSON.";
+                "Сформируй ответ, мимику и 2 варианта ответа игрока в JSON. " +
+                "ЗАПРЕТ НА КОПИПАСТ: dialogueText — это твоя реакция на слова игрока (не повторяй реплику игрока дословно), " +
+                "а choiceLeft и choiceRight должны быть короткими (до 7–9 слов) и не совпадать с dialogueText.";
 
             string userPrompt = $"Игрок говорит тебе: \"{playerInput}\"";
 
             string rawJson = await EnqueueLLMRequestAsync(systemPrompt, userPrompt, AIGrammars.SceneDirectorGbnf);
             return ParseJsonSafe<SceneDirectorResponse>(rawJson);
         }
+
         public async Task<RealityCheckResponse> EvaluateCustomPlan(
             string worldSituation,
             List<string> playerInventory,
@@ -188,7 +237,11 @@ namespace GameAI.Core
             }
         }
 
-        private async Task<string> EnqueueLLMRequestAsync(string systemPrompt, string userMessage, string gbnfGrammar)
+        private async Task<string> EnqueueLLMRequestAsync(
+            string systemPrompt,
+            string userMessage,
+            string gbnfGrammar,
+            float? customRepeatPenalty = null)
         {
             if (llmAgent == null)
             {
@@ -204,9 +257,11 @@ namespace GameAI.Core
                     await _imageGenPauseTcs.Task;
                 }
 
+                // Не накапливаем сырые JSON-ответы в истории LLMAgent — используем только внешнее сжатое окно
                 llmAgent.chat.Clear();
                 llmAgent.systemPrompt = systemPrompt;
                 llmAgent.grammar = gbnfGrammar;
+                ApplySamplingOverrides(customRepeatPenalty);
 
                 string result = await llmAgent.Chat(userMessage, null, null, false);
 
@@ -224,8 +279,74 @@ namespace GameAI.Core
             }
             finally
             {
+                ApplySamplingOverrides();
                 _executionLock.Release();
             }
+        }
+
+        #endregion
+
+        #region Проверка на зацикливание текста
+
+        private static bool IsTextLooping(SceneDirectorResponse response, string playerAction)
+        {
+            if (response == null || string.IsNullOrWhiteSpace(response.dialogueText))
+            {
+                return false;
+            }
+
+            string dialogueNorm = NormalizeForComparison(response.dialogueText);
+            string actionNorm = NormalizeForComparison(playerAction);
+            string leftNorm = NormalizeForComparison(response.choiceLeft?.text);
+            string rightNorm = NormalizeForComparison(response.choiceRight?.text);
+
+            if (IsNearDuplicate(dialogueNorm, actionNorm))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(leftNorm) &&
+                (IsNearDuplicate(leftNorm, dialogueNorm) || IsNearDuplicate(leftNorm, actionNorm)))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(rightNorm) &&
+                (IsNearDuplicate(rightNorm, dialogueNorm) || IsNearDuplicate(rightNorm, actionNorm)))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(leftNorm) && !string.IsNullOrEmpty(rightNorm) &&
+                IsNearDuplicate(leftNorm, rightNorm))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string NormalizeForComparison(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+            string cleaned = Regex.Replace(text.Trim().ToLowerInvariant(), @"[^\p{L}\p{N}\s]+", " ");
+            return Regex.Replace(cleaned, @"\s+", " ").Trim();
+        }
+
+        private static bool IsNearDuplicate(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            if (a == b) return true;
+
+            int minLen = Mathf.Min(a.Length, b.Length);
+            int maxLen = Mathf.Max(a.Length, b.Length);
+            if (minLen >= 12 && (a.Contains(b) || b.Contains(a)) && (float)minLen / maxLen >= 0.75f)
+            {
+                return true;
+            }
+
+            return false;
         }
 
         #endregion
