@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 using GameAI.Core;
+using GameAI.Scene25D;
 using GameAI.UI;
 
 namespace GameAI.Gameplay
@@ -20,7 +21,8 @@ namespace GameAI.Gameplay
         [Header("Optional Integrations")]
         [SerializeField] private SmoothCamera25D smoothCamera;
         [SerializeField] private StoryPresetManager storyPresetManager;
-        [Tooltip("Сюда на следующем шаге повесим ProceduralPoseController для 2.5D-манекена.")]
+        [SerializeField] private SceneBuilder25D sceneBuilder;
+        [Tooltip("Опциональный ProceduralPoseController для 2.5D-манекена.")]
         [SerializeField] private MonoBehaviour proceduralPoseController;
 
         [Header("Camera Zoom Mapping")]
@@ -46,10 +48,11 @@ namespace GameAI.Gameplay
         private bool _isPausedForCustomInput;
         private bool _isTransitioning;
 
-        // Подготовленный вызов ProceduralPoseController без жёсткой зависимости до создания класса
+        // Подготовленный вызов ProceduralPoseController без жёсткой зависимости от порядка компиляции
+        private MonoBehaviour _resolvedPoseTarget;
         private MethodInfo _poseBeatMethod;
-        private MethodInfo _poseParamsMethod;
-        private bool _poseMethodsResolved;
+        private MethodInfo _poseParams5Method;
+        private MethodInfo _poseParams4Method;
 
         // Текущая сцена и кэш предгенерации (Lookahead)
         private SceneDirectorResponse _currentScene;
@@ -66,6 +69,7 @@ namespace GameAI.Gameplay
             if (aiDispatcher == null) aiDispatcher = AIAgentDispatcher.Instance;
             if (smoothCamera == null) smoothCamera = FindFirstObjectByType<SmoothCamera25D>();
             if (storyPresetManager == null) storyPresetManager = FindFirstObjectByType<StoryPresetManager>();
+            if (sceneBuilder == null) sceneBuilder = FindFirstObjectByType<SceneBuilder25D>();
             TryAutoFindProceduralPoseController();
 
             if (choiceCrosshair != null)
@@ -165,6 +169,11 @@ namespace GameAI.Gameplay
                 choiceCrosshair.HideChoices();
             }
 
+            if (sceneBuilder != null)
+            {
+                sceneBuilder.BuildSceneFromDirector(scene, BuildStoryContext(scene));
+            }
+
             PlayBeat(0);
 
             // Запускаем фоновую предгенерацию обеих веток, пока проигрывается последовательность битов
@@ -253,29 +262,50 @@ namespace GameAI.Gameplay
         {
             if (proceduralPoseController == null || beat == null) return;
 
-            if (!_poseMethodsResolved)
+            if (_resolvedPoseTarget != proceduralPoseController)
             {
-                _poseMethodsResolved = true;
+                _resolvedPoseTarget = proceduralPoseController;
                 Type ctrlType = proceduralPoseController.GetType();
+
                 _poseBeatMethod = ctrlType.GetMethod("ApplyBeatPose", new[] { typeof(SceneBeat) })
-                               ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(SceneBeat) });
-                _poseParamsMethod = ctrlType.GetMethod("ApplyBeatPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) })
-                                 ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) });
+                               ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(SceneBeat) })
+                               ?? ctrlType.GetMethod("SetPose", new[] { typeof(SceneBeat) });
+
+                _poseParams5Method = ctrlType.GetMethod("ApplyBeatPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) })
+                                  ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) })
+                                  ?? ctrlType.GetMethod("SetPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string), typeof(string) });
+
+                _poseParams4Method = ctrlType.GetMethod("ApplyBeatPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string) })
+                                  ?? ctrlType.GetMethod("ApplyPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string) })
+                                  ?? ctrlType.GetMethod("SetPose", new[] { typeof(float), typeof(float), typeof(float), typeof(string) });
             }
+
+            string handPose = string.IsNullOrWhiteSpace(beat.handPose) ? "idle" : beat.handPose;
+            string emotion = string.IsNullOrWhiteSpace(beat.emotion) ? "neutral" : beat.emotion;
 
             if (_poseBeatMethod != null)
             {
                 _poseBeatMethod.Invoke(proceduralPoseController, new object[] { beat });
             }
-            else if (_poseParamsMethod != null)
+            else if (_poseParams5Method != null)
             {
-                _poseParamsMethod.Invoke(proceduralPoseController, new object[]
+                _poseParams5Method.Invoke(proceduralPoseController, new object[]
                 {
                     beat.headTilt,
                     beat.bodyLean,
                     beat.shakeIntensity,
-                    beat.handPose ?? "idle",
-                    beat.emotion ?? "neutral"
+                    handPose,
+                    emotion
+                });
+            }
+            else if (_poseParams4Method != null)
+            {
+                _poseParams4Method.Invoke(proceduralPoseController, new object[]
+                {
+                    beat.headTilt,
+                    beat.bodyLean,
+                    beat.shakeIntensity,
+                    handPose
                 });
             }
         }

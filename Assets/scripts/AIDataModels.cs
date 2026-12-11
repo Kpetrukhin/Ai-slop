@@ -49,6 +49,9 @@ namespace GameAI.Core
         public ChoiceOption choiceLeft;
         public ChoiceOption choiceRight;
 
+        // Опциональная JSON-схема локации для SceneBuilder25D (если сгенерирована заранее)
+        public string sceneLayoutJson;
+
         // Свойства совместимости (игнорируются JsonUtility, сохраняют работоспособность вспомогательных скриптов вроде AITestRunner)
         public string dialogueText
         {

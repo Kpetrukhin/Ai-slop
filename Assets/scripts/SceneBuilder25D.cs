@@ -117,6 +117,7 @@ ws ::= [ \t\n\r]*";
         [SerializeField, Range(1, 20)] private int inferenceSteps = 6;
         [SerializeField] private float requestTimeoutSeconds = 90f;
         [SerializeField] private bool autoQueueUnlistedMissingAssets = true;
+        [SerializeField] private bool requestLayoutFromLlmWhenMissing = true;
 
         [Header("Chroma Key Settings")]
         [SerializeField, Range(0.01f, 0.5f)] private float chromaTolerance = 0.12f;
@@ -144,6 +145,7 @@ ws ::= [ \t\n\r]*";
         private readonly HashSet<string> _queuedOrActiveAssetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool _isProcessingQueue;
         private CancellationTokenSource _lifetimeCts;
+        private CancellationTokenSource _sceneDirectorBuildCts;
 
         private void Awake()
         {
@@ -163,6 +165,13 @@ ws ::= [ \t\n\r]*";
 
         private void OnDestroy()
         {
+            if (_sceneDirectorBuildCts != null)
+            {
+                _sceneDirectorBuildCts.Cancel();
+                _sceneDirectorBuildCts.Dispose();
+                _sceneDirectorBuildCts = null;
+            }
+
             if (_lifetimeCts != null)
             {
                 _lifetimeCts.Cancel();
@@ -211,11 +220,70 @@ ws ::= [ \t\n\r]*";
         }
 
         /// <summary>
+        /// Запускает сборку 2.5D-сцены из SceneDirectorResponse при старте новой сцены в SceneLoopManager.
+        /// Использует готовую JSON-схему, запрос раскладки через AIAgentDispatcher или безопасный fallback по каталогу.
+        /// </summary>
+        public void BuildSceneFromDirector(SceneDirectorResponse scene, string storyContext = null)
+        {
+            if (scene == null) return;
+
+            if (catalogManager == null)
+            {
+                catalogManager = FindFirstObjectByType<AssetCatalogManager>();
+            }
+            if (localImageGenerator == null)
+            {
+                localImageGenerator = FindFirstObjectByType<LocalImageGenerator>();
+            }
+
+            if (catalogManager == null)
+            {
+                Debug.LogWarning("[SceneBuilder25D] AssetCatalogManager не найден — сборка 2.5D-сцены пропущена.");
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(scene.sceneLayoutJson))
+            {
+                SceneLayoutResponse directLayout = ParseLayoutJsonSafe(scene.sceneLayoutJson);
+                if (HasAnyLayoutData(directLayout))
+                {
+                    BuildScene(directLayout);
+                    return;
+                }
+            }
+
+            if (_sceneDirectorBuildCts != null)
+            {
+                _sceneDirectorBuildCts.Cancel();
+                _sceneDirectorBuildCts.Dispose();
+                _sceneDirectorBuildCts = null;
+            }
+
+            if (_lifetimeCts == null)
+            {
+                _lifetimeCts = new CancellationTokenSource();
+            }
+
+            _sceneDirectorBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            _ = BuildSceneFromDirectorAsync(scene, storyContext, _sceneDirectorBuildCts.Token);
+        }
+
+        /// <summary>
         /// Собирает 2.5D-сцену из распарсенной схемы SceneLayoutResponse.
         /// </summary>
         public void BuildScene(SceneLayoutResponse layout)
         {
-            if (layout == null || catalogManager == null) return;
+            if (layout == null) return;
+
+            if (catalogManager == null)
+            {
+                catalogManager = FindFirstObjectByType<AssetCatalogManager>();
+            }
+            if (localImageGenerator == null)
+            {
+                localImageGenerator = FindFirstObjectByType<LocalImageGenerator>();
+            }
+            if (catalogManager == null) return;
 
             EnsureSceneHierarchy();
             ClearDynamicPropsAndPending();
@@ -328,8 +396,140 @@ ws ::= [ \t\n\r]*";
 
             if (_generationQueue.Count > 0 && !_isProcessingQueue)
             {
-                _ = ProcessGenerationQueueAsync(_lifetimeCts.Token);
+                CancellationToken queueToken = _lifetimeCts != null ? _lifetimeCts.Token : CancellationToken.None;
+                _ = ProcessGenerationQueueAsync(queueToken);
             }
+        }
+
+        private async Task BuildSceneFromDirectorAsync(
+            SceneDirectorResponse scene,
+            string storyContext,
+            CancellationToken token)
+        {
+            try
+            {
+                if (requestLayoutFromLlmWhenMissing && AIAgentDispatcher.Instance != null)
+                {
+                    string sceneSummary = BuildDirectorSceneSummary(scene, storyContext);
+                    string promptContext = BuildScenePromptContext();
+
+                    string rawLayoutJson = await AIAgentDispatcher.Instance.RequestSceneLayoutJsonAsync(
+                        sceneSummary,
+                        promptContext,
+                        Scene25DGrammars.SceneLayoutGbnf
+                    );
+
+                    if (token.IsCancellationRequested) return;
+
+                    SceneLayoutResponse llmLayout = ParseLayoutJsonSafe(rawLayoutJson);
+                    if (HasAnyLayoutData(llmLayout))
+                    {
+                        scene.sceneLayoutJson = rawLayoutJson;
+                        BuildScene(llmLayout);
+                        return;
+                    }
+                }
+
+                if (token.IsCancellationRequested) return;
+
+                SceneLayoutResponse fallbackLayout = BuildFallbackLayoutFromDirector(scene);
+                if (HasAnyLayoutData(fallbackLayout))
+                {
+                    BuildScene(fallbackLayout);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Сцена сменилась до завершения раскладки — игнорируем устаревший результат
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[SceneBuilder25D] Ошибка сборки сцены из SceneDirectorResponse: {ex.Message}");
+            }
+        }
+
+        private SceneLayoutResponse BuildFallbackLayoutFromDirector(SceneDirectorResponse scene)
+        {
+            SceneLayoutResponse layout = new SceneLayoutResponse();
+            if (scene == null || catalogManager == null) return layout;
+
+            List<string> queryTags = new List<string>();
+            if (scene.beats != null)
+            {
+                for (int i = 0; i < scene.beats.Count; i++)
+                {
+                    SceneBeat beat = scene.beats[i];
+                    if (beat == null) continue;
+
+                    if (beat.artTags != null)
+                    {
+                        for (int j = 0; j < beat.artTags.Length; j++)
+                        {
+                            if (!string.IsNullOrWhiteSpace(beat.artTags[j]))
+                            {
+                                queryTags.Add(beat.artTags[j]);
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(beat.actionDescription))
+                    {
+                        queryTags.AddRange(AssetCatalogManager.ExtractTagsFromText(beat.actionDescription));
+                    }
+                }
+            }
+
+            if (queryTags.Count > 0)
+            {
+                if (catalogManager.TryFindSimilarAssetByTags(AssetCategory.Floor, queryTags, out AssetCatalogEntry floorEntry, 0.15f))
+                {
+                    layout.floorId = floorEntry.assetId;
+                }
+                if (catalogManager.TryFindSimilarAssetByTags(AssetCategory.Wall, queryTags, out AssetCatalogEntry wallEntry, 0.15f))
+                {
+                    layout.wallId = wallEntry.assetId;
+                }
+            }
+
+            return layout;
+        }
+
+        private static string BuildDirectorSceneSummary(SceneDirectorResponse scene, string storyContext)
+        {
+            StringBuilder sb = new StringBuilder(384);
+            if (!string.IsNullOrWhiteSpace(storyContext))
+            {
+                sb.AppendLine(storyContext.Trim());
+            }
+
+            if (scene?.beats != null)
+            {
+                for (int i = 0; i < scene.beats.Count; i++)
+                {
+                    SceneBeat beat = scene.beats[i];
+                    if (beat == null) continue;
+
+                    if (!string.IsNullOrWhiteSpace(beat.actionDescription))
+                    {
+                        sb.Append("- ").AppendLine(beat.actionDescription.Trim());
+                    }
+                    if (beat.artTags != null && beat.artTags.Length > 0)
+                    {
+                        sb.Append("  tags: ").AppendLine(string.Join(", ", beat.artTags));
+                    }
+                }
+            }
+
+            return sb.ToString().Trim();
+        }
+
+        private static bool HasAnyLayoutData(SceneLayoutResponse layout)
+        {
+            if (layout == null) return false;
+            return !string.IsNullOrWhiteSpace(layout.floorId) ||
+                   !string.IsNullOrWhiteSpace(layout.wallId) ||
+                   (layout.props != null && layout.props.Count > 0) ||
+                   (layout.missingAssetsToGenerate != null && layout.missingAssetsToGenerate.Count > 0);
         }
 
         #region Спавн пола, стены и пропсов в 2.5D
@@ -686,7 +886,7 @@ ws ::= [ \t\n\r]*";
                 return basePrompt;
             }
 
-            return $"{basePrompt}, centered single object, solid uniform white background, 2d game sprite, crisp silhouette";
+            return $"{basePrompt}, centered single object, isolated on solid bright green #00FF00 background, 2d flat illustration, bold black outline, crisp silhouette";
         }
 
         private string BuildSimplePayload(string prompt)
@@ -839,7 +1039,9 @@ ws ::= [ \t\n\r]*";
 
         private static SceneLayoutResponse ParseLayoutJsonSafe(string rawOutput)
         {
-            string trimmed = rawOutput.Trim();
+            if (string.IsNullOrWhiteSpace(rawOutput)) return null;
+
+            string trimmed = Regex.Replace(rawOutput, @"<think>[\s\S]*?(</think>|$)", "", RegexOptions.IgnoreCase).Trim();
             trimmed = Regex.Replace(trimmed, @"^```(?:json)?\s*", "", RegexOptions.IgnoreCase);
             trimmed = Regex.Replace(trimmed, @"\s*```$", "");
 

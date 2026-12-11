@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using GameAI.Core;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
 
@@ -111,6 +112,7 @@ namespace GameAI.Scene25D
             }
 
             await _generationLock.WaitAsync(cancellationToken);
+            AIAgentDispatcher.Instance?.NotifyImageGenerationStarted();
             try
             {
                 bool success = await RunSdProcessAsync(exePath, engineDir, arguments, cancellationToken);
@@ -160,6 +162,7 @@ namespace GameAI.Scene25D
             finally
             {
                 TryDeleteFile(tempOutputPath);
+                AIAgentDispatcher.Instance?.NotifyImageGenerationFinished();
                 _generationLock.Release();
             }
         }
@@ -372,19 +375,39 @@ namespace GameAI.Scene25D
                 return string.Empty;
             }
 
-            string filter = string.IsNullOrWhiteSpace(nameFilter) ? "Qwen3" : nameFilter.Trim();
-            string[] ggufFiles = Directory.GetFiles(streamingAssetsPath, "*.gguf", SearchOption.AllDirectories);
+            const string requiredQwen3Substring = "Qwen3";
+            string customFilter = string.IsNullOrWhiteSpace(nameFilter) ? requiredQwen3Substring : nameFilter.Trim();
 
+            string[] ggufFiles = Directory.GetFiles(streamingAssetsPath, "*.gguf", SearchOption.AllDirectories);
+            Array.Sort(ggufFiles, StringComparer.OrdinalIgnoreCase);
+
+            string fallbackQwen3Path = string.Empty;
             for (int i = 0; i < ggufFiles.Length; i++)
             {
-                string fileName = Path.GetFileName(ggufFiles[i]);
-                if (fileName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
+                string fullPath = ggufFiles[i];
+                if (!string.Equals(Path.GetExtension(fullPath), ".gguf", StringComparison.OrdinalIgnoreCase))
                 {
-                    return ggufFiles[i];
+                    continue;
+                }
+
+                string fileName = Path.GetFileName(fullPath);
+                if (fileName.IndexOf(requiredQwen3Substring, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    continue;
+                }
+
+                if (fileName.IndexOf(customFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return fullPath;
+                }
+
+                if (string.IsNullOrEmpty(fallbackQwen3Path))
+                {
+                    fallbackQwen3Path = fullPath;
                 }
             }
 
-            return string.Empty;
+            return fallbackQwen3Path;
         }
 
         private static bool ValidateRequiredFiles(
@@ -436,13 +459,13 @@ namespace GameAI.Scene25D
         private static void DestroyUnityObject(UnityEngine.Object obj)
         {
             if (obj == null) return;
-            if (Application.isPlaying)
+            if (Application.isEditor && !Application.isPlaying)
             {
-                Destroy(obj);
+                DestroyImmediate(obj);
             }
             else
             {
-                DestroyImmediate(obj);
+                Destroy(obj);
             }
         }
 

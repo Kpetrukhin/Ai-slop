@@ -38,9 +38,10 @@ namespace GameAI.Core
 
         [Header("Writer Sampling Settings")]
         [SerializeField] private bool overrideSamplingSettings = true;
-        [SerializeField, Range(0.0f, 2.0f)] private float writerTemperature = 0.85f;
-        [SerializeField, Range(0.0f, 1.0f)] private float writerTopP = 0.9f;
-        [SerializeField, Range(1.0f, 2.0f)] private float writerRepeatPenalty = 1.18f;
+        [SerializeField] private bool useGbnfGrammar = false;
+        [SerializeField, Range(0.0f, 2.0f)] private float writerTemperature = 0.7f;
+        [SerializeField, Range(0.0f, 1.0f)] private float writerTopP = 0.8f;
+        [SerializeField, Range(1.0f, 2.0f)] private float writerRepeatPenalty = 1.15f;
         [SerializeField, Range(16, 512)] private int repeatLastN = 128;
 
         [Header("Director Sampling Settings")]
@@ -54,7 +55,8 @@ namespace GameAI.Core
 
         private readonly SemaphoreSlim _executionLock = new SemaphoreSlim(1, 1);
         private TaskCompletionSource<bool> _imageGenPauseTcs;
-        private bool _isGeneratingImages;
+        private int _imageGenActiveCount;
+        private bool _isGeneratingImages => _imageGenActiveCount > 0;
 
         private void Awake()
         {
@@ -128,7 +130,7 @@ namespace GameAI.Core
                 Debug.LogWarning("[AIAgentDispatcher] Обнаружен копипаст/зацикливание текста у Сценариста. Перегенерирую с усиленным repeatPenalty...");
                 string retryPrompt =
                     $"{writerUserPrompt}\n\n" +
-                    "[ПОВТОР — ОШИБКА]: Не копируй текст игрока! Напиши 3–4 новых кадра-бита (чередуй безмолвные действия и прямую речь персонажей без Рассказчика) и 2 новых контрастных действия игрока от 1-го лица (до 7 слов).";
+                    "[ПОВТОР — ОШИБКА]: Не копируй текст игрока! Напиши 3–4 новых кадра-бита (чередуй безмолвные действия и прямую речь персонажей без Рассказчика) и 2 новых контрастных выбора СТРОГО от 1-го лица игрока (до 7 слов, например: \"Я спрашиваю...\", \"Я подхожу к окну\", без действий за NPC).";
 
                 float boostedPenalty = Mathf.Clamp(writerRepeatPenalty + 0.12f, 1.2f, 1.45f);
                 string retryJson = await EnqueueLLMRequestAsync(
@@ -189,7 +191,7 @@ namespace GameAI.Core
                 "- Чередуй немые кадры действия (speakerName=\"\", dialogueLine=\"\") и живые реплики персонажа (speakerName=\"" + npcName + "\", dialogueLine=\"прямая речь\"). Запрещён \"Рассказчик\".\n" +
                 "- actionDescription: скрытое описание действия в кадре.\n" +
                 "- durationTicks: целое 40–50.\n" +
-                "- choiceLeft, choiceRight: 2 коротких (до 7 слов) контрастных ответа/действия игрока от 1-го лица.";
+                "- choiceLeft, choiceRight: {\"text\": \"...\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"} — 2 коротких (до 7 слов) контрастных ответа/действия СТРОГО от 1-го лица игрока (например: \"Я спрашиваю...\", \"Я подхожу к окну\"), без действий за NPC и без 3-го лица.";
 
             string userPrompt = $"Игрок говорит {npcName}: \"{playerInput}\"";
 
@@ -247,6 +249,47 @@ namespace GameAI.Core
             return ParseJsonSafe<RealityCheckResponse>(rawJson);
         }
 
+        /// <summary>
+        /// Запрашивает у Постановщика визуала (directorAgent) JSON-раскладку 2.5D-сцены (floorId, wallId, props, missingAssetsToGenerate).
+        /// </summary>
+        public async Task<string> RequestSceneLayoutJsonAsync(
+            string sceneSummary,
+            string availableAssetsContext,
+            string sceneLayoutGbnf)
+        {
+            LLMAgent layoutAgent = directorAgent != null ? directorAgent : writerAgent;
+            if (layoutAgent == null)
+            {
+                return string.Empty;
+            }
+
+            string systemPrompt =
+                "Ты — архитектор 2.5D-сцены. По описанию текущей сцены и списку доступных ассетов верни ТОЛЬКО валидный JSON:\n" +
+                "- floorId: строковый ID текстуры пола (желательно из [AVAILABLE_ASSETS] floor, или новый snake_case ID).\n" +
+                "- wallId: строковый ID задней стены (желательно из [AVAILABLE_ASSETS] wall, или новый snake_case ID).\n" +
+                "- props: массив 2–4 объектов {\"assetId\": \"...\", \"posX\": число, \"posZ\": число, \"scaleMultiplier\": 1.0} строго в границах [SCENE_BOUNDS].\n" +
+                "- missingAssetsToGenerate: ТОЛЬКО для тех assetId, которых НЕТ в [AVAILABLE_ASSETS], добавь {\"assetId\": \"...\", \"category\": \"floor\"|\"wall\"|\"prop\", \"imagePrompt\": \"короткое описание на английском\", \"tags\": [\"tag1\", \"tag2\"]}.";
+
+            string userPrompt =
+                $"{(string.IsNullOrWhiteSpace(availableAssetsContext) ? "[AVAILABLE_ASSETS]: (empty)" : availableAssetsContext.Trim())}\n\n" +
+                $"[СЦЕНА]:\n{(string.IsNullOrWhiteSpace(sceneSummary) ? "Комната в триллере." : sceneSummary.Trim())}";
+
+            if (logConstructedPrompts)
+            {
+                Debug.Log($"[AIAgentDispatcher] Layout SystemPrompt:\n{systemPrompt}\n\nUserPrompt:\n{userPrompt}");
+            }
+
+            return await EnqueueLLMRequestAsync(
+                layoutAgent,
+                systemPrompt,
+                userPrompt,
+                sceneLayoutGbnf,
+                directorTemperature,
+                directorTopP,
+                directorRepeatPenalty
+            );
+        }
+
         #endregion
 
         #region Промпты и постановка визуала (Агент 1 и Агент 2)
@@ -265,7 +308,7 @@ namespace GameAI.Core
                 "  * emotion: neutral | angry | sad | scared | happy.\n" +
                 "  * durationTicks: целое от 40 до 50.\n" +
                 "  ЗАПРЕЩЕНО: использовать \"Рассказчик\", \"Narrator\" или выводить описание действий в dialogueLine.\n" +
-                "- choiceLeft, choiceRight: {\"text\": \"...\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"} — 2 коротких (до 7 слов) контрастных действия или реплики самого игрока от 1-го лица (инфинитив: \"Спросить Аню...\", \"Выглянуть в окно\")."
+                "- choiceLeft, choiceRight: {\"text\": \"...\", \"tone\": \"aggressive\" | \"kind\" | \"neutral\"} — 2 коротких (до 7 слов) контрастных действия или реплики СТРОГО от 1-го лица игрока (от слова \"Я\" или прямой речи игрока, например: \"Я спрашиваю...\", \"Я подхожу к окну\"). ЗАПРЕЩЕНО писать действия за NPC или от 3-го лица (например: \"Аня уходит\", \"Он достаёт нож\")."
             );
 
             if (storyPresetManager != null && !string.IsNullOrWhiteSpace(storyPresetManager.customSettingPrompt))
@@ -578,17 +621,23 @@ namespace GameAI.Core
 
         public void NotifyImageGenerationStarted()
         {
-            if (_isGeneratingImages) return;
-            _isGeneratingImages = true;
-            _imageGenPauseTcs = new TaskCompletionSource<bool>();
+            _imageGenActiveCount++;
+            if (_imageGenActiveCount == 1)
+            {
+                _imageGenPauseTcs = new TaskCompletionSource<bool>();
+            }
         }
 
         public void NotifyImageGenerationFinished()
         {
-            if (!_isGeneratingImages) return;
-            _isGeneratingImages = false;
-            _imageGenPauseTcs?.TrySetResult(true);
-            OnAfterImageGeneration?.Invoke();
+            if (_imageGenActiveCount <= 0) return;
+
+            _imageGenActiveCount--;
+            if (_imageGenActiveCount == 0)
+            {
+                _imageGenPauseTcs?.TrySetResult(true);
+                OnAfterImageGeneration?.Invoke();
+            }
         }
 
         private void TriggerImageGenerationHook(string[] tags)
@@ -627,7 +676,7 @@ namespace GameAI.Core
                 // Не накапливаем сырые JSON-ответы в истории LLMAgent — используем только внешнее сжатое окно
                 targetAgent.chat.Clear();
                 targetAgent.systemPrompt = systemPrompt;
-                targetAgent.grammar = gbnfGrammar;
+                targetAgent.grammar = useGbnfGrammar ? gbnfGrammar : string.Empty;
                 ApplySamplingOverrides(targetAgent, targetTemp, targetTopP, targetRepeatPenalty);
 
                 string result = await targetAgent.Chat(userMessage, null, null, false);
@@ -753,7 +802,9 @@ namespace GameAI.Core
 
         private string CleanMarkdownJson(string text)
         {
-            string trimmed = text.Trim();
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+            string trimmed = Regex.Replace(text, @"<think>[\s\S]*?(</think>|$)", "", RegexOptions.IgnoreCase).Trim();
 
             trimmed = Regex.Replace(trimmed, @"^```(?:json)?\s*", "", RegexOptions.IgnoreCase);
             trimmed = Regex.Replace(trimmed, @"\s*```$", "");

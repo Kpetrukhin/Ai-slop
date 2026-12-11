@@ -338,8 +338,7 @@ namespace GameAI.Scene25D
                 );
                 if (cleaned != generatedTex)
                 {
-                    if (Application.isPlaying) Destroy(generatedTex);
-                    else DestroyImmediate(generatedTex);
+                    DestroyUnityObject(generatedTex);
                     generatedTex = cleaned;
                 }
             }
@@ -528,7 +527,7 @@ namespace GameAI.Scene25D
 
             if (!tex.LoadImage(bytes, markNonReadable: false))
             {
-                Destroy(tex);
+                DestroyUnityObject(tex);
                 Debug.LogWarning($"[AssetCatalogManager] Не удалось декодировать PNG для '{entry.assetId}'");
                 return null;
             }
@@ -539,7 +538,7 @@ namespace GameAI.Scene25D
                 Texture2D cleaned = ChromaKeyProcessor.RemoveSolidBackground(tex, chromaKeyTolerance, chromaKeyEdgeSoftness);
                 if (cleaned != tex)
                 {
-                    Destroy(tex);
+                    DestroyUnityObject(tex);
                     tex = cleaned;
                 }
             }
@@ -680,13 +679,13 @@ namespace GameAI.Scene25D
 
             if (_spriteCache.TryGetValue(assetId, out Sprite oldSprite))
             {
-                if (oldSprite != null) Destroy(oldSprite);
+                DestroyUnityObject(oldSprite);
                 _spriteCache.Remove(assetId);
             }
 
             if (_textureCache.TryGetValue(assetId, out Texture2D oldTex))
             {
-                if (oldTex != null) Destroy(oldTex);
+                DestroyUnityObject(oldTex);
                 _textureCache.Remove(assetId);
             }
         }
@@ -695,15 +694,28 @@ namespace GameAI.Scene25D
         {
             foreach (Sprite sprite in _spriteCache.Values)
             {
-                if (sprite != null) Destroy(sprite);
+                DestroyUnityObject(sprite);
             }
             _spriteCache.Clear();
 
             foreach (Texture2D tex in _textureCache.Values)
             {
-                if (tex != null) Destroy(tex);
+                DestroyUnityObject(tex);
             }
             _textureCache.Clear();
+        }
+
+        private static void DestroyUnityObject(UnityEngine.Object obj)
+        {
+            if (obj == null) return;
+            if (Application.isEditor && !Application.isPlaying)
+            {
+                DestroyImmediate(obj);
+            }
+            else
+            {
+                Destroy(obj);
+            }
         }
 
         private static bool TryReadDatabaseFromFile(string path, out AssetCatalogDatabase db)
