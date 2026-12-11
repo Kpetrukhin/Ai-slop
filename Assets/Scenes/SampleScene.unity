@@ -259,7 +259,7 @@ RectTransform:
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
   m_AnchoredPosition: {x: 0, y: 82}
-  m_SizeDelta: {x: 161, y: 29}
+  m_SizeDelta: {x: 794.2122, y: 39.4011}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!114 &171047817
 MonoBehaviour:
@@ -591,6 +591,7 @@ MonoBehaviour:
   speakerNameText: {fileID: 1195669721}
   dialogueText: {fileID: 1697661570}
   baseCharsPerSecond: 35
+  quickTapMaxDuration: 0.2
   blipAudioSource: {fileID: 187493904}
   blipClip: {fileID: 8300000, guid: 70543ae02f24bf446976571ae8b487f5, type: 3}
   pitchRange: {x: 0.92, y: 1.08}
@@ -2087,7 +2088,7 @@ RectTransform:
   m_AnchorMin: {x: 0, y: 0}
   m_AnchorMax: {x: 1, y: 1}
   m_AnchoredPosition: {x: 0, y: 0}
-  m_SizeDelta: {x: 424.7754, y: 0}
+  m_SizeDelta: {x: 0, y: 0}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!114 &1490375581
 MonoBehaviour:
@@ -2136,7 +2137,7 @@ MonoBehaviour:
   m_faceColor:
     serializedVersion: 2
     rgba: 4294967295
-  m_fontSize: 18
+  m_fontSize: 23.6
   m_fontSizeBase: 29.4
   m_fontWeight: 400
   m_enableAutoSizing: 1
@@ -2271,11 +2272,20 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 1ca024221606ce34f9d6969ace8ad56e, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::GameAI.Core.AIAgentDispatcher
-  llmAgent: {fileID: 1529575442}
+  writerAgent: {fileID: 1529575442}
+  directorAgent: {fileID: 0}
   systemContextSensor: {fileID: 1529575443}
   storyPresetManager: {fileID: 1529575444}
   logRawResponses: 1
   logConstructedPrompts: 0
+  overrideSamplingSettings: 1
+  writerTemperature: 0.85
+  writerTopP: 0.9
+  writerRepeatPenalty: 1.18
+  repeatLastN: 128
+  directorTemperature: 0.35
+  directorTopP: 0.9
+  directorRepeatPenalty: 1.08
 --- !u!114 &1529575442
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -2379,6 +2389,10 @@ MonoBehaviour:
   aiDispatcher: {fileID: 1529575441}
   dialogueBox: {fileID: 187493905}
   choiceCrosshair: {fileID: 1925694735}
+  smoothCamera: {fileID: 0}
+  storyPresetManager: {fileID: 0}
+  proceduralPoseController: {fileID: 0}
+  cameraBaseOrthoSize: 5
   startingSceneContext: "\u0423\u0442\u0440\u043E \u0432 \u0437\u0430\u0433\u043E\u0440\u043E\u0434\u043D\u043E\u043C
     \u0434\u043E\u043C\u0435. \u041D\u0430 \u043A\u0443\u0445\u043D\u0435 \u0434\u0435\u0432\u0443\u0448\u043A\u0430
     \u0410\u043D\u044F \u0437\u0430\u0432\u0430\u0440\u0438\u0432\u0430\u0435\u0442
@@ -2392,6 +2406,10 @@ MonoBehaviour:
     \u0421\u043D\u0438\u0437\u0443 \u0437\u043E\u0432\u0451\u0442 \u043F\u0438\u0442\u044C
     \u0447\u0430\u0439 \u0434\u0435\u0432\u0443\u0448\u043A\u0430 \u0410\u043D\u044F."
   defaultFallbackTicks: 40
+  minBeatTicks: 30
+  maxBeatTicks: 60
+  maxHistoryEntries: 3
+  playerInventory: []
 --- !u!1 &1653573906
 GameObject:
   m_ObjectHideFlags: 0
