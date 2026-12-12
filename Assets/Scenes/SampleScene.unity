@@ -820,7 +820,7 @@ Transform:
   m_GameObject: {fileID: 330585543}
   serializedVersion: 2
   m_LocalRotation: {x: 0.17364816, y: 0, z: 0, w: 0.9848078}
-  m_LocalPosition: {x: -13.78, y: 8.08, z: -14.43}
+  m_LocalPosition: {x: 0, y: 6.08, z: -16.71}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
@@ -2092,6 +2092,8 @@ GameObject:
   - component: {fileID: 1529575442}
   - component: {fileID: 1529575443}
   - component: {fileID: 1529575441}
+  - component: {fileID: 1529575447}
+  - component: {fileID: 1529575446}
   m_Layer: 0
   m_Name: AI_System
   m_TagString: Untagged
@@ -2160,7 +2162,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::GameAI.Core.AIAgentDispatcher
   writerAgent: {fileID: 1529575442}
-  directorAgent: {fileID: 0}
+  directorAgent: {fileID: 1529575442}
   systemContextSensor: {fileID: 1529575443}
   storyPresetManager: {fileID: 1529575444}
   logRawResponses: 1
@@ -2277,9 +2279,9 @@ MonoBehaviour:
   aiDispatcher: {fileID: 1529575441}
   dialogueBox: {fileID: 187493905}
   choiceCrosshair: {fileID: 1925694735}
-  smoothCamera: {fileID: 0}
-  storyPresetManager: {fileID: 0}
-  sceneBuilder: {fileID: 0}
+  smoothCamera: {fileID: 330585548}
+  storyPresetManager: {fileID: 1529575444}
+  sceneBuilder: {fileID: 1945888612}
   proceduralPoseController: {fileID: 0}
   cameraBaseOrthoSize: 5
   startingSceneContext: "\u0423\u0442\u0440\u043E \u0432 \u0437\u0430\u0433\u043E\u0440\u043E\u0434\u043D\u043E\u043C
@@ -2299,6 +2301,55 @@ MonoBehaviour:
   maxBeatTicks: 60
   maxHistoryEntries: 3
   playerInventory: []
+--- !u!114 &1529575446
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1529575437}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7e4a9c21d8b54f019a3e6c8b12f04d9a, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::GameAI.Scene25D.LocalImageGenerator
+  engineFolderName: SD-Engine
+  executableName: sd-cli.exe
+  diffusionModelFileName: z_image_turbo-Q2_K.gguf
+  vaeFileName: ae.safetensors
+  llmNameContains: Qwen3
+  imageWidth: 512
+  imageHeight: 512
+  steps: 6
+  cfgScale: 1
+  processTimeoutSeconds: 180
+  logCliCommand: 0
+  testPrompt: old wooden tavern table
+  testIsProp: 1
+  testApplyChromaKey: 1
+  testSaveToCatalog: 1
+  lastGeneratedPreview: {fileID: 0}
+--- !u!114 &1529575447
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1529575437}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 32926036fad4da845b8550cee41d8bb8, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::GameAI.Scene25D.AssetCatalogManager
+  catalogFileName: assets_catalog.json
+  generatedSpritesFolder: GeneratedAssets
+  initialBaseAssets: []
+  spritePixelsPerUnit: 100
+  textureFilterMode: 1
+  applyChromaKeyOnLoad: 0
+  chromaKeyTolerance: 0.12
+  chromaKeyEdgeSoftness: 0.06
+  tagSimilarityThreshold: 0.5
 --- !u!1 &1653573906
 GameObject:
   m_ObjectHideFlags: 0
@@ -3205,6 +3256,7 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 1945888611}
+  - component: {fileID: 1945888612}
   m_Layer: 0
   m_Name: WorldRoot
   m_TagString: Untagged
@@ -3227,6 +3279,47 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1945888612
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1945888610}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3b7db11186a722544993b893797a0a6f, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::GameAI.Scene25D.SceneBuilder25D
+  catalogManager: {fileID: 0}
+  localImageGenerator: {fileID: 0}
+  floorAnchor: {fileID: 0}
+  wallAnchor: {fileID: 0}
+  propsContainer: {fileID: 0}
+  detailLevel: 1
+  minimumModeMaxProps: 2
+  foregroundLayerBoundsZ: {x: -4, y: -1}
+  createAmbientParticlesInUltra: 1
+  ultraOnlyParticleObjects: []
+  floorWorldSize: {x: 24, y: 14}
+  wallPosZ: 8
+  stretchWallToFloorWidth: 1
+  spriteTiltAngle: 20
+  propBoundsX: {x: -10, y: 10}
+  propBoundsZ: {x: -4.5, y: 5.5}
+  addBoxCollidersToProps: 1
+  floorMaterialOverride: {fileID: 0}
+  spriteMaterialOverride: {fileID: 0}
+  preferLocalCliGenerator: 1
+  zImageEndpoint: http://127.0.0.1:7860/sdapi/v1/txt2img
+  payloadMode: 1
+  generatedImageSize: 512
+  inferenceSteps: 6
+  requestTimeoutSeconds: 90
+  autoQueueUnlistedMissingAssets: 1
+  requestLayoutFromLlmWhenMissing: 1
+  chromaTolerance: 0.12
+  chromaSoftness: 0.06
 --- !u!1 &2110246043
 GameObject:
   m_ObjectHideFlags: 0
