@@ -57,6 +57,8 @@ namespace GameAI.Core
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
         private TaskCompletionSource<bool> _imageGenPauseTcs;
         private int _imageGenActiveCount;
+        private int _activeRequestCount;
+        private int _syncPrimitivesDisposed;
         private volatile bool _isDisposed;
         private bool _isGeneratingImages => _imageGenActiveCount > 0;
 
@@ -77,6 +79,7 @@ namespace GameAI.Core
         private void OnDestroy()
         {
             _isDisposed = true;
+            Thread.MemoryBarrier();
             if (Instance == this)
             {
                 Instance = null;
@@ -84,6 +87,7 @@ namespace GameAI.Core
 
             _imageGenPauseTcs?.TrySetCanceled();
 
+            // Сначала отменяем токены, чтобы ожидающие задачи вышли из SemaphoreSlim.WaitAsync
             try
             {
                 if (!_lifetimeCts.IsCancellationRequested)
@@ -93,6 +97,22 @@ namespace GameAI.Core
             }
             catch (ObjectDisposedException)
             {
+            }
+
+            // Освобождаем SemaphoreSlim и CTS только когда активные задачи уже размотались
+            TryDisposeSyncPrimitives();
+        }
+
+        private void TryDisposeSyncPrimitives()
+        {
+            if (!_isDisposed || Volatile.Read(ref _activeRequestCount) > 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _syncPrimitivesDisposed, 1, 0) != 0)
+            {
+                return;
             }
 
             try
@@ -697,30 +717,32 @@ namespace GameAI.Core
             float targetRepeatPenalty,
             CancellationToken cancellationToken = default)
         {
-            if (_isDisposed || cancellationToken.IsCancellationRequested)
-            {
-                return string.Empty;
-            }
-
-            if (targetAgent == null)
-            {
-                Debug.LogError("[AIAgentDispatcher] Не назначен компонент LLMAgent (writerAgent / directorAgent)!");
-                return string.Empty;
-            }
-
-            CancellationTokenSource linkedCts;
-            try
-            {
-                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token, cancellationToken);
-            }
-            catch (ObjectDisposedException)
-            {
-                return string.Empty;
-            }
-
+            Interlocked.Increment(ref _activeRequestCount);
             bool lockAcquired = false;
+
             try
             {
+                if (_isDisposed || cancellationToken.IsCancellationRequested)
+                {
+                    return string.Empty;
+                }
+
+                if (targetAgent == null)
+                {
+                    Debug.LogError("[AIAgentDispatcher] Не назначен компонент LLMAgent (writerAgent / directorAgent)!");
+                    return string.Empty;
+                }
+
+                CancellationTokenSource linkedCts;
+                try
+                {
+                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token, cancellationToken);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return string.Empty;
+                }
+
                 using (linkedCts)
                 {
                     await _executionLock.WaitAsync(linkedCts.Token);
@@ -771,7 +793,7 @@ namespace GameAI.Core
             }
             catch (Exception ex)
             {
-                if (_isDisposed || cancellationToken.IsCancellationRequested)
+                if (_isDisposed || cancellationToken.IsCancellationRequested || IsExpectedShutdownException(ex))
                 {
                     return string.Empty;
                 }
@@ -782,7 +804,7 @@ namespace GameAI.Core
             }
             finally
             {
-                if (lockAcquired && !_isDisposed)
+                if (lockAcquired)
                 {
                     try
                     {
@@ -792,7 +814,39 @@ namespace GameAI.Core
                     {
                     }
                 }
+
+                if (Interlocked.Decrement(ref _activeRequestCount) == 0 && _isDisposed)
+                {
+                    TryDisposeSyncPrimitives();
+                }
             }
+        }
+
+        private static bool IsExpectedShutdownException(Exception ex)
+        {
+            while (ex != null)
+            {
+                if (ex is ObjectDisposedException || ex is OperationCanceledException)
+                {
+                    return true;
+                }
+
+                if (ex is AggregateException agg)
+                {
+                    foreach (Exception inner in agg.Flatten().InnerExceptions)
+                    {
+                        if (IsExpectedShutdownException(inner))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                ex = ex.InnerException;
+            }
+
+            return false;
         }
 
         #endregion
@@ -906,23 +960,77 @@ namespace GameAI.Core
             if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 
             // 1. Вырезаем блоки размышлений <think>...</think> (включая оборванный префикс до </think> или незакрытый <think>)
-            string trimmed = Regex.Replace(text, @"<think>[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
+            string trimmed = Regex.Replace(text, @"<think\b[^>]*>[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
             trimmed = Regex.Replace(trimmed, @"^[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
-            trimmed = Regex.Replace(trimmed, @"<think>[\s\S]*$", string.Empty, RegexOptions.IgnoreCase);
+            trimmed = Regex.Replace(trimmed, @"<think\b[^>]*>[\s\S]*$", string.Empty, RegexOptions.IgnoreCase);
 
             // 2. Убираем markdown-обёртку кода (```json ... ```)
             trimmed = Regex.Replace(trimmed, @"```(?:json)?", string.Empty, RegexOptions.IgnoreCase).Trim();
 
-            // 3. Ищем первую открывающую { и последнюю закрывающую }, игнорируя [0] и любой текст до начала объекта
+            // 3. Ищем первую открывающую { и соответствующую (или последнюю) закрывающую }, игнорируя [0] и текст до/после объекта
             int startIndex = trimmed.IndexOf('{');
-            int endIndex = trimmed.LastIndexOf('}');
+            if (startIndex < 0) return string.Empty;
 
-            if (startIndex >= 0 && endIndex > startIndex)
+            int endIndex = FindMatchingJsonObjectEnd(trimmed, startIndex);
+            if (endIndex <= startIndex)
+            {
+                endIndex = trimmed.LastIndexOf('}');
+            }
+
+            if (endIndex > startIndex)
             {
                 return trimmed.Substring(startIndex, endIndex - startIndex + 1).Trim();
             }
 
             return string.Empty;
+        }
+
+        private static int FindMatchingJsonObjectEnd(string text, int startIndex)
+        {
+            int depth = 0;
+            bool inString = false;
+            bool isEscaped = false;
+
+            for (int i = startIndex; i < text.Length; i++)
+            {
+                char c = text[i];
+
+                if (inString)
+                {
+                    if (isEscaped)
+                    {
+                        isEscaped = false;
+                    }
+                    else if (c == '\\')
+                    {
+                        isEscaped = true;
+                    }
+                    else if (c == '"')
+                    {
+                        inString = false;
+                    }
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inString = true;
+                }
+                else if (c == '{')
+                {
+                    depth++;
+                }
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return i;
+                    }
+                }
+            }
+
+            return -1;
         }
 
         #endregion
