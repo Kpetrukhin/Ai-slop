@@ -75,3 +75,4 @@ crashlytics-build.properties
 /[Aa]ssets/[Ss]treamingAssets/aa/*
 /Assets/StreamingAssets/LlamaLib-v2.0.5
 /SD-Engine
+Assets/StreamingAssets/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
