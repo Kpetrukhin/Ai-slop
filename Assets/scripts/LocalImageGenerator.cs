@@ -46,12 +46,16 @@ namespace GameAI.Scene25D
 
         private readonly SemaphoreSlim _generationLock = new SemaphoreSlim(1, 1);
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
+        private int _activeGenerationCount;
+        private int _syncPrimitivesDisposed;
         private volatile bool _isDisposed;
 
         private void OnDestroy()
         {
             _isDisposed = true;
+            Thread.MemoryBarrier();
 
+            // Сначала отменяем CTS, чтобы ожидающие задачи корректно вышли из WaitAsync
             try
             {
                 if (!_lifetimeCts.IsCancellationRequested)
@@ -61,6 +65,21 @@ namespace GameAI.Scene25D
             }
             catch (ObjectDisposedException)
             {
+            }
+
+            TryDisposeSyncPrimitives();
+        }
+
+        private void TryDisposeSyncPrimitives()
+        {
+            if (!_isDisposed || Volatile.Read(ref _activeGenerationCount) > 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _syncPrimitivesDisposed, 1, 0) != 0)
+            {
+                return;
             }
 
             try
@@ -145,20 +164,26 @@ namespace GameAI.Scene25D
                 Debug.Log($"[LocalImageGenerator] Запуск: \"{exePath}\" {arguments}");
             }
 
-            CancellationTokenSource linkedCts;
-            try
-            {
-                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token, cancellationToken);
-            }
-            catch (ObjectDisposedException)
-            {
-                return null;
-            }
-
+            Interlocked.Increment(ref _activeGenerationCount);
             bool lockAcquired = false;
             bool notifiedDispatcher = false;
             try
             {
+                if (_isDisposed || cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                CancellationTokenSource linkedCts;
+                try
+                {
+                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token, cancellationToken);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+
                 using (linkedCts)
                 {
                     await _generationLock.WaitAsync(linkedCts.Token);
@@ -234,7 +259,7 @@ namespace GameAI.Scene25D
                     AIAgentDispatcher.Instance?.NotifyImageGenerationFinished();
                 }
 
-                if (lockAcquired && !_isDisposed)
+                if (lockAcquired)
                 {
                     try
                     {
@@ -243,6 +268,11 @@ namespace GameAI.Scene25D
                     catch (ObjectDisposedException)
                     {
                     }
+                }
+
+                if (Interlocked.Decrement(ref _activeGenerationCount) == 0 && _isDisposed)
+                {
+                    TryDisposeSyncPrimitives();
                 }
             }
         }
