@@ -54,8 +54,10 @@ namespace GameAI.Core
         public event Action OnAfterImageGeneration;
 
         private readonly SemaphoreSlim _executionLock = new SemaphoreSlim(1, 1);
+        private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
         private TaskCompletionSource<bool> _imageGenPauseTcs;
         private int _imageGenActiveCount;
+        private volatile bool _isDisposed;
         private bool _isGeneratingImages => _imageGenActiveCount > 0;
 
         private void Awake()
@@ -74,7 +76,40 @@ namespace GameAI.Core
 
         private void OnDestroy()
         {
-            _executionLock?.Dispose();
+            _isDisposed = true;
+            if (Instance == this)
+            {
+                Instance = null;
+            }
+
+            _imageGenPauseTcs?.TrySetCanceled();
+
+            try
+            {
+                if (!_lifetimeCts.IsCancellationRequested)
+                {
+                    _lifetimeCts.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                _executionLock.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                _lifetimeCts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         private void ApplySamplingOverrides(
@@ -255,7 +290,8 @@ namespace GameAI.Core
         public async Task<string> RequestSceneLayoutJsonAsync(
             string sceneSummary,
             string availableAssetsContext,
-            string sceneLayoutGbnf)
+            string sceneLayoutGbnf,
+            CancellationToken cancellationToken = default)
         {
             LLMAgent layoutAgent = directorAgent != null ? directorAgent : writerAgent;
             if (layoutAgent == null)
@@ -286,7 +322,8 @@ namespace GameAI.Core
                 sceneLayoutGbnf,
                 directorTemperature,
                 directorTopP,
-                directorRepeatPenalty
+                directorRepeatPenalty,
+                cancellationToken
             );
         }
 
@@ -657,45 +694,104 @@ namespace GameAI.Core
             string gbnfGrammar,
             float targetTemp,
             float targetTopP,
-            float targetRepeatPenalty)
+            float targetRepeatPenalty,
+            CancellationToken cancellationToken = default)
         {
+            if (_isDisposed || cancellationToken.IsCancellationRequested)
+            {
+                return string.Empty;
+            }
+
             if (targetAgent == null)
             {
                 Debug.LogError("[AIAgentDispatcher] Не назначен компонент LLMAgent (writerAgent / directorAgent)!");
                 return string.Empty;
             }
 
-            await _executionLock.WaitAsync();
+            CancellationTokenSource linkedCts;
             try
             {
-                if (_isGeneratingImages && _imageGenPauseTcs != null)
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token, cancellationToken);
+            }
+            catch (ObjectDisposedException)
+            {
+                return string.Empty;
+            }
+
+            bool lockAcquired = false;
+            try
+            {
+                using (linkedCts)
                 {
-                    await _imageGenPauseTcs.Task;
+                    await _executionLock.WaitAsync(linkedCts.Token);
+                    lockAcquired = true;
+
+                    if (_isDisposed || linkedCts.IsCancellationRequested)
+                    {
+                        return string.Empty;
+                    }
+
+                    TaskCompletionSource<bool> pauseTcs = _imageGenPauseTcs;
+                    if (_isGeneratingImages && pauseTcs != null)
+                    {
+                        using (linkedCts.Token.Register(() => pauseTcs.TrySetCanceled()))
+                        {
+                            await pauseTcs.Task;
+                        }
+                    }
+
+                    if (_isDisposed || linkedCts.IsCancellationRequested || targetAgent == null)
+                    {
+                        return string.Empty;
+                    }
+
+                    // Не накапливаем сырые JSON-ответы в истории LLMAgent — используем только внешнее сжатое окно
+                    targetAgent.chat.Clear();
+                    targetAgent.systemPrompt = systemPrompt;
+                    targetAgent.grammar = useGbnfGrammar ? gbnfGrammar : string.Empty;
+                    ApplySamplingOverrides(targetAgent, targetTemp, targetTopP, targetRepeatPenalty);
+
+                    string result = await targetAgent.Chat(userMessage, null, null, false);
+
+                    if (logRawResponses)
+                    {
+                        Debug.Log($"[AIAgentDispatcher] Raw Output ({targetAgent.name}):\n{result}");
+                    }
+
+                    return result;
                 }
-
-                // Не накапливаем сырые JSON-ответы в истории LLMAgent — используем только внешнее сжатое окно
-                targetAgent.chat.Clear();
-                targetAgent.systemPrompt = systemPrompt;
-                targetAgent.grammar = useGbnfGrammar ? gbnfGrammar : string.Empty;
-                ApplySamplingOverrides(targetAgent, targetTemp, targetTopP, targetRepeatPenalty);
-
-                string result = await targetAgent.Chat(userMessage, null, null, false);
-
-                if (logRawResponses)
-                {
-                    Debug.Log($"[AIAgentDispatcher] Raw Output ({targetAgent.name}):\n{result}");
-                }
-
-                return result;
+            }
+            catch (OperationCanceledException)
+            {
+                return string.Empty;
+            }
+            catch (ObjectDisposedException)
+            {
+                return string.Empty;
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[AIAgentDispatcher] Ошибка инференса LLM ({targetAgent.name}): {ex.Message}");
+                if (_isDisposed || cancellationToken.IsCancellationRequested)
+                {
+                    return string.Empty;
+                }
+
+                string agentName = targetAgent != null ? targetAgent.name : "null";
+                Debug.LogError($"[AIAgentDispatcher] Ошибка инференса LLM ({agentName}): {ex.Message}");
                 return string.Empty;
             }
             finally
             {
-                _executionLock.Release();
+                if (lockAcquired && !_isDisposed)
+                {
+                    try
+                    {
+                        _executionLock.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
             }
         }
 
@@ -788,6 +884,11 @@ namespace GameAI.Core
             }
 
             string cleanedJson = CleanMarkdownJson(rawOutput);
+            if (string.IsNullOrWhiteSpace(cleanedJson))
+            {
+                Debug.LogWarning($"[AIAgentDispatcher] В ответе модели не найден валидный JSON-объект.\nСырой ответ: {rawOutput}");
+                return new T();
+            }
 
             try
             {
@@ -804,20 +905,24 @@ namespace GameAI.Core
         {
             if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 
-            string trimmed = Regex.Replace(text, @"<think>[\s\S]*?(</think>|$)", "", RegexOptions.IgnoreCase).Trim();
+            // 1. Вырезаем блоки размышлений <think>...</think> (включая оборванный префикс до </think> или незакрытый <think>)
+            string trimmed = Regex.Replace(text, @"<think>[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
+            trimmed = Regex.Replace(trimmed, @"^[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
+            trimmed = Regex.Replace(trimmed, @"<think>[\s\S]*$", string.Empty, RegexOptions.IgnoreCase);
 
-            trimmed = Regex.Replace(trimmed, @"^```(?:json)?\s*", "", RegexOptions.IgnoreCase);
-            trimmed = Regex.Replace(trimmed, @"\s*```$", "");
+            // 2. Убираем markdown-обёртку кода (```json ... ```)
+            trimmed = Regex.Replace(trimmed, @"```(?:json)?", string.Empty, RegexOptions.IgnoreCase).Trim();
 
+            // 3. Ищем первую открывающую { и последнюю закрывающую }, игнорируя [0] и любой текст до начала объекта
             int startIndex = trimmed.IndexOf('{');
             int endIndex = trimmed.LastIndexOf('}');
 
             if (startIndex >= 0 && endIndex > startIndex)
             {
-                trimmed = trimmed.Substring(startIndex, endIndex - startIndex + 1);
+                return trimmed.Substring(startIndex, endIndex - startIndex + 1).Trim();
             }
 
-            return trimmed.Trim();
+            return string.Empty;
         }
 
         #endregion

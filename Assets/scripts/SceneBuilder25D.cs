@@ -173,11 +173,13 @@ ws ::= [ \t\n\r]*";
         private readonly Queue<MissingAssetRequest> _generationQueue = new Queue<MissingAssetRequest>();
         private readonly HashSet<string> _queuedOrActiveAssetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool _isProcessingQueue;
+        private volatile bool _isDestroyed;
         private CancellationTokenSource _lifetimeCts;
         private CancellationTokenSource _sceneDirectorBuildCts;
 
         private void Awake()
         {
+            _isDestroyed = false;
             _lifetimeCts = new CancellationTokenSource();
 
             if (catalogManager == null)
@@ -196,19 +198,12 @@ ws ::= [ \t\n\r]*";
 
         private void OnDestroy()
         {
-            if (_sceneDirectorBuildCts != null)
-            {
-                _sceneDirectorBuildCts.Cancel();
-                _sceneDirectorBuildCts.Dispose();
-                _sceneDirectorBuildCts = null;
-            }
+            _isDestroyed = true;
+            _generationQueue.Clear();
+            _queuedOrActiveAssetIds.Clear();
 
-            if (_lifetimeCts != null)
-            {
-                _lifetimeCts.Cancel();
-                _lifetimeCts.Dispose();
-                _lifetimeCts = null;
-            }
+            CancelAndDisposeCts(ref _sceneDirectorBuildCts);
+            CancelAndDisposeCts(ref _lifetimeCts);
 
             if (_runtimeFloorMaterial != null)
             {
@@ -290,7 +285,7 @@ ws ::= [ \t\n\r]*";
         /// </summary>
         public void BuildSceneFromDirector(SceneDirectorResponse scene, string storyContext = null)
         {
-            if (scene == null) return;
+            if (scene == null || _isDestroyed) return;
 
             if (catalogManager == null)
             {
@@ -317,20 +312,24 @@ ws ::= [ \t\n\r]*";
                 }
             }
 
-            if (_sceneDirectorBuildCts != null)
-            {
-                _sceneDirectorBuildCts.Cancel();
-                _sceneDirectorBuildCts.Dispose();
-                _sceneDirectorBuildCts = null;
-            }
+            CancelAndDisposeCts(ref _sceneDirectorBuildCts);
+
+            if (_isDestroyed) return;
 
             if (_lifetimeCts == null)
             {
                 _lifetimeCts = new CancellationTokenSource();
             }
 
-            _sceneDirectorBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-            _ = BuildSceneFromDirectorAsync(scene, storyContext, _sceneDirectorBuildCts.Token);
+            try
+            {
+                _sceneDirectorBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+                _ = BuildSceneFromDirectorAsync(scene, storyContext, _sceneDirectorBuildCts.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Объект уже уничтожается при выходе из Play Mode
+            }
         }
 
         /// <summary>
@@ -338,7 +337,7 @@ ws ::= [ \t\n\r]*";
         /// </summary>
         public void BuildScene(SceneLayoutResponse layout)
         {
-            if (layout == null) return;
+            if (layout == null || _isDestroyed) return;
 
             _lastAppliedLayout = layout;
 
@@ -474,10 +473,22 @@ ws ::= [ \t\n\r]*";
 
             OnSceneLayoutApplied?.Invoke(layout);
 
-            if (_generationQueue.Count > 0 && !_isProcessingQueue)
+            if (!_isDestroyed && _generationQueue.Count > 0 && !_isProcessingQueue)
             {
-                CancellationToken queueToken = _lifetimeCts != null ? _lifetimeCts.Token : CancellationToken.None;
-                _ = ProcessGenerationQueueAsync(queueToken);
+                CancellationToken queueToken;
+                try
+                {
+                    queueToken = _lifetimeCts != null ? _lifetimeCts.Token : CancellationToken.None;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                if (!queueToken.IsCancellationRequested)
+                {
+                    _ = ProcessGenerationQueueAsync(queueToken);
+                }
             }
         }
 
@@ -488,6 +499,8 @@ ws ::= [ \t\n\r]*";
         {
             try
             {
+                if (_isDestroyed || token.IsCancellationRequested) return;
+
                 if (requestLayoutFromLlmWhenMissing && AIAgentDispatcher.Instance != null)
                 {
                     string sceneSummary = BuildDirectorSceneSummary(scene, storyContext);
@@ -496,10 +509,11 @@ ws ::= [ \t\n\r]*";
                     string rawLayoutJson = await AIAgentDispatcher.Instance.RequestSceneLayoutJsonAsync(
                         sceneSummary,
                         promptContext,
-                        Scene25DGrammars.SceneLayoutGbnf
+                        Scene25DGrammars.SceneLayoutGbnf,
+                        token
                     );
 
-                    if (token.IsCancellationRequested) return;
+                    if (_isDestroyed || token.IsCancellationRequested) return;
 
                     SceneLayoutResponse llmLayout = ParseLayoutJsonSafe(rawLayoutJson);
                     if (HasAnyLayoutData(llmLayout))
@@ -510,7 +524,7 @@ ws ::= [ \t\n\r]*";
                     }
                 }
 
-                if (token.IsCancellationRequested) return;
+                if (_isDestroyed || token.IsCancellationRequested) return;
 
                 SceneLayoutResponse fallbackLayout = BuildFallbackLayoutFromDirector(scene);
                 if (HasAnyLayoutData(fallbackLayout))
@@ -520,11 +534,18 @@ ws ::= [ \t\n\r]*";
             }
             catch (OperationCanceledException)
             {
-                // Сцена сменилась до завершения раскладки — игнорируем устаревший результат
+                // Сцена сменилась или Play Mode остановлен — игнорируем устаревший результат
+            }
+            catch (ObjectDisposedException)
+            {
+                // Семафор/токен уже освобождён при выходе из Play Mode
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[SceneBuilder25D] Ошибка сборки сцены из SceneDirectorResponse: {ex.Message}");
+                if (!_isDestroyed && !token.IsCancellationRequested)
+                {
+                    Debug.LogWarning($"[SceneBuilder25D] Ошибка сборки сцены из SceneDirectorResponse: {ex.Message}");
+                }
             }
         }
 
@@ -869,7 +890,7 @@ ws ::= [ \t\n\r]*";
 
         private async Task ProcessGenerationQueueAsync(CancellationToken token)
         {
-            if (_isProcessingQueue) return;
+            if (_isProcessingQueue || _isDestroyed || token.IsCancellationRequested) return;
             _isProcessingQueue = true;
 
             // Блокируем очередь LLM на время работы диффузионной модели, чтобы не перегрузить VRAM
@@ -877,7 +898,7 @@ ws ::= [ \t\n\r]*";
 
             try
             {
-                while (_generationQueue.Count > 0 && !token.IsCancellationRequested)
+                while (_generationQueue.Count > 0 && !token.IsCancellationRequested && !_isDestroyed)
                 {
                     MissingAssetRequest request = _generationQueue.Dequeue();
                     if (request == null || string.IsNullOrWhiteSpace(request.assetId)) continue;
@@ -903,6 +924,8 @@ ws ::= [ \t\n\r]*";
                                 token
                             );
 
+                            if (token.IsCancellationRequested || _isDestroyed) break;
+
                             if (savedEntry != null)
                             {
                                 SpawnPendingOccurrences(request.assetId, savedEntry.assetId);
@@ -915,7 +938,7 @@ ws ::= [ \t\n\r]*";
                             ? await CustomImageGeneratorAsync(request, token)
                             : await RequestImageFromZImageTurboAsync(request, token);
 
-                        if (token.IsCancellationRequested) break;
+                        if (token.IsCancellationRequested || _isDestroyed) break;
 
                         if (rawPng == null || rawPng.Length == 0)
                         {
@@ -949,6 +972,12 @@ ws ::= [ \t\n\r]*";
                             }
                         }
 
+                        if (token.IsCancellationRequested || _isDestroyed || catalogManager == null)
+                        {
+                            Destroy(generatedTex);
+                            break;
+                        }
+
                         savedEntry = catalogManager.SaveGeneratedAssetAndRegister(
                             request.assetId,
                             category,
@@ -957,7 +986,7 @@ ws ::= [ \t\n\r]*";
                             generatedTex
                         );
 
-                        if (savedEntry != null)
+                        if (savedEntry != null && !_isDestroyed && !token.IsCancellationRequested)
                         {
                             SpawnPendingOccurrences(request.assetId, savedEntry.assetId);
                             OnMissingAssetGeneratedAndSpawned?.Invoke(savedEntry);
@@ -967,8 +996,16 @@ ws ::= [ \t\n\r]*";
                     {
                         break;
                     }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
                     catch (Exception ex)
                     {
+                        if (_isDestroyed || token.IsCancellationRequested)
+                        {
+                            break;
+                        }
                         Debug.LogError($"[SceneBuilder25D] Ошибка генерации '{request.assetId}': {ex.Message}");
                     }
                     finally
@@ -1383,20 +1420,51 @@ ws ::= [ \t\n\r]*";
             }
         }
 
+        private static void CancelAndDisposeCts(ref CancellationTokenSource cts)
+        {
+            CancellationTokenSource local = cts;
+            cts = null;
+            if (local == null) return;
+
+            try
+            {
+                if (!local.IsCancellationRequested)
+                {
+                    local.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                try
+                {
+                    local.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
         private static SceneLayoutResponse ParseLayoutJsonSafe(string rawOutput)
         {
             if (string.IsNullOrWhiteSpace(rawOutput)) return null;
 
-            string trimmed = Regex.Replace(rawOutput, @"<think>[\s\S]*?(</think>|$)", "", RegexOptions.IgnoreCase).Trim();
-            trimmed = Regex.Replace(trimmed, @"^```(?:json)?\s*", "", RegexOptions.IgnoreCase);
-            trimmed = Regex.Replace(trimmed, @"\s*```$", "");
+            string trimmed = Regex.Replace(rawOutput, @"<think>[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
+            trimmed = Regex.Replace(trimmed, @"^[\s\S]*?</think>", string.Empty, RegexOptions.IgnoreCase);
+            trimmed = Regex.Replace(trimmed, @"<think>[\s\S]*$", string.Empty, RegexOptions.IgnoreCase);
+            trimmed = Regex.Replace(trimmed, @"```(?:json)?", string.Empty, RegexOptions.IgnoreCase).Trim();
 
             int start = trimmed.IndexOf('{');
             int end = trimmed.LastIndexOf('}');
-            if (start >= 0 && end > start)
+            if (start < 0 || end <= start)
             {
-                trimmed = trimmed.Substring(start, end - start + 1);
+                return null;
             }
+
+            trimmed = trimmed.Substring(start, end - start + 1).Trim();
 
             try
             {
