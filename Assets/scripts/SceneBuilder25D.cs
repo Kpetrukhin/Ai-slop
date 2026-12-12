@@ -1299,7 +1299,8 @@ ws ::= [ \t\n\r]*";
             if (_pendingPropsByAssetId.TryGetValue(requestedAssetId, out List<PendingPropInstance> pendingList))
             {
                 _pendingPropsByAssetId.Remove(requestedAssetId);
-                bool hasEntry = catalogManager != null && catalogManager.TryGetAsset(resolvedAssetId, out AssetCatalogEntry entry);
+                AssetCatalogEntry entry = null;
+                bool hasEntry = catalogManager != null && catalogManager.TryGetAsset(resolvedAssetId, out entry);
                 Sprite propSprite = catalogManager != null ? catalogManager.GetOrLoadSprite(resolvedAssetId) : null;
 
                 for (int i = 0; i < pendingList.Count; i++)
