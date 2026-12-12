@@ -45,6 +45,7 @@ namespace GameAI.Scene25D
         [SerializeField] private bool testSaveToCatalog = true;
         [SerializeField] private Texture2D lastGeneratedPreview;
 
+        private static readonly SemaphoreSlim _globalProcessLock = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _generationLock = new SemaphoreSlim(1, 1);
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
         private int _activeGenerationCount;
@@ -190,6 +191,7 @@ namespace GameAI.Scene25D
 
             Interlocked.Increment(ref _activeGenerationCount);
             bool lockAcquired = false;
+            bool globalLockAcquired = false;
             bool notifiedDispatcher = false;
             try
             {
@@ -212,6 +214,9 @@ namespace GameAI.Scene25D
                 {
                     await _generationLock.WaitAsync(linkedCts.Token);
                     lockAcquired = true;
+
+                    await _globalProcessLock.WaitAsync(linkedCts.Token);
+                    globalLockAcquired = true;
 
                     if (_isDisposed || linkedCts.IsCancellationRequested)
                     {
@@ -281,6 +286,11 @@ namespace GameAI.Scene25D
                 if (notifiedDispatcher)
                 {
                     AIAgentDispatcher.Instance?.NotifyImageGenerationFinished();
+                }
+
+                if (globalLockAcquired)
+                {
+                    _globalProcessLock.Release();
                 }
 
                 if (lockAcquired)
@@ -379,7 +389,7 @@ namespace GameAI.Scene25D
                    $"-W {imageWidth} -H {imageHeight} " +
                    $"--steps {steps} " +
                    $"--cfg-scale {cfgText} " +
-                   $"--offload-to-cpu --diffusion-fa";
+                   $"--offload-to-cpu --diffusion-fa --clip-on-cpu --vae-tiling";
         }
 
         private async Task<bool> RunSdProcessAsync(

@@ -122,12 +122,13 @@ ws ::= [ \t\n\r]*";
         [SerializeField] private GameObject[] ultraOnlyParticleObjects;
 
         [Header("2.5D Layout Settings (X & Z Plane)")]
-        [SerializeField] private Vector2 floorWorldSize = new Vector2(24f, 14f);
-        [SerializeField] private float wallPosZ = 8f;
+        [SerializeField] private Vector2 floorWorldSize = new Vector2(16f, 10f);
+        [SerializeField] private float wallPosZ = 5f;
+        [SerializeField] private bool overrideLegacyRoomSizeWithCompact = true;
         [SerializeField] private bool stretchWallToFloorWidth = true;
         [SerializeField] private float spriteTiltAngle = 20f;
-        [SerializeField] private Vector2 propBoundsX = new Vector2(-10f, 10f);
-        [SerializeField] private Vector2 propBoundsZ = new Vector2(-4.5f, 5.5f);
+        [SerializeField] private Vector2 propBoundsX = new Vector2(-7f, 7f);
+        [SerializeField] private Vector2 propBoundsZ = new Vector2(-3.5f, 4f);
         [SerializeField] private bool addBoxCollidersToProps = true;
 
         [Header("URP Rendering")]
@@ -195,6 +196,7 @@ ws ::= [ \t\n\r]*";
 
         private readonly Queue<MissingAssetRequest> _generationQueue = new Queue<MissingAssetRequest>();
         private readonly HashSet<string> _queuedOrActiveAssetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _generationQueueLock = new SemaphoreSlim(1, 1);
         private string _currentlyGeneratingAssetId;
         private bool _isProcessingQueue;
         private volatile bool _isDestroyed;
@@ -227,16 +229,40 @@ ws ::= [ \t\n\r]*";
 
         private void ApplyLegacyFastSettingsIfNeeded()
         {
-            if (!overrideLegacy512WithFast256) return;
-
-            if (generatedImageSize == 512)
+            if (overrideLegacy512WithFast256)
             {
-                generatedImageSize = 256;
+                if (generatedImageSize == 512)
+                {
+                    generatedImageSize = 256;
+                }
+
+                if (inferenceSteps == 6)
+                {
+                    inferenceSteps = 4;
+                }
             }
 
-            if (inferenceSteps == 6)
+            if (overrideLegacyRoomSizeWithCompact)
             {
-                inferenceSteps = 4;
+                if (Mathf.Approximately(floorWorldSize.x, 24f) && Mathf.Approximately(floorWorldSize.y, 14f))
+                {
+                    floorWorldSize = new Vector2(16f, 10f);
+                }
+
+                if (Mathf.Approximately(wallPosZ, 8f))
+                {
+                    wallPosZ = 5f;
+                }
+
+                if (Mathf.Approximately(propBoundsX.x, -10f) && Mathf.Approximately(propBoundsX.y, 10f))
+                {
+                    propBoundsX = new Vector2(-7f, 7f);
+                }
+
+                if (Mathf.Approximately(propBoundsZ.x, -4.5f) && Mathf.Approximately(propBoundsZ.y, 5.5f))
+                {
+                    propBoundsZ = new Vector2(-3.5f, 4f);
+                }
             }
         }
 
@@ -1129,22 +1155,30 @@ ws ::= [ \t\n\r]*";
         private async Task ProcessGenerationQueueAsync(CancellationToken token)
         {
             Interlocked.Increment(ref _activeAsyncOperations);
-            if (_isProcessingQueue || _isDestroyed || token.IsCancellationRequested)
-            {
-                if (Interlocked.Decrement(ref _activeAsyncOperations) == 0 && _isDestroyed)
-                {
-                    TryDisposeLifetimeCts();
-                }
-                return;
-            }
-
-            _isProcessingQueue = true;
-
-            // Уведомляем диспетчер о фоновой генерации (без блокировки диалогов при pauseLlmDuringImageGeneration=false)
-            AIAgentDispatcher.Instance?.NotifyImageGenerationStarted();
+            bool lockAcquired = false;
+            bool notifiedDispatcher = false;
 
             try
             {
+                if (_isDestroyed || token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await _generationQueueLock.WaitAsync(token);
+                lockAcquired = true;
+
+                if (_isDestroyed || token.IsCancellationRequested || _generationQueue.Count == 0)
+                {
+                    return;
+                }
+
+                _isProcessingQueue = true;
+
+                // Уведомляем диспетчер о фоновой генерации (без блокировки диалогов при pauseLlmDuringImageGeneration=false)
+                AIAgentDispatcher.Instance?.NotifyImageGenerationStarted();
+                notifiedDispatcher = true;
+
                 while (_generationQueue.Count > 0 && !token.IsCancellationRequested && !_isDestroyed)
                 {
                     MissingAssetRequest request = _generationQueue.Dequeue();
@@ -1265,10 +1299,32 @@ ws ::= [ \t\n\r]*";
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                // Остановка Play Mode или уничтожение объекта
+            }
+            catch (ObjectDisposedException)
+            {
+                // Семафор/токен уже освобождён при выходе из Play Mode
+            }
             finally
             {
                 _isProcessingQueue = false;
-                AIAgentDispatcher.Instance?.NotifyImageGenerationFinished();
+                if (notifiedDispatcher)
+                {
+                    AIAgentDispatcher.Instance?.NotifyImageGenerationFinished();
+                }
+
+                if (lockAcquired)
+                {
+                    try
+                    {
+                        _generationQueueLock.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
 
                 if (!_isDestroyed && _generationQueue.Count > 0 && !token.IsCancellationRequested)
                 {
@@ -1497,7 +1553,7 @@ ws ::= [ \t\n\r]*";
             {
                 GameObject wallAnchorGo = new GameObject("WallAnchor");
                 wallAnchorGo.transform.SetParent(transform, false);
-                wallAnchorGo.transform.localPosition = new Vector3(0f, 0f, 8f);
+                wallAnchorGo.transform.localPosition = new Vector3(0f, 0f, wallPosZ);
                 wallAnchorGo.transform.localRotation = Quaternion.identity;
                 wallAnchorGo.transform.localScale = Vector3.one;
                 wallAnchor = wallAnchorGo.transform;
@@ -1856,6 +1912,14 @@ ws ::= [ \t\n\r]*";
             if (Interlocked.CompareExchange(ref _lifetimeCtsDisposed, 1, 0) != 0)
             {
                 return;
+            }
+
+            try
+            {
+                _generationQueueLock.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
             }
 
             CancellationTokenSource local = _lifetimeCts;
