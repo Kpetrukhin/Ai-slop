@@ -877,7 +877,7 @@ MonoBehaviour:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 330585543}
-  m_Enabled: 1
+  m_Enabled: 0
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 3c9146c0eb7138948bb4e75806b109c5, type: 3}
   m_Name: 
@@ -1676,7 +1676,7 @@ Transform:
   m_GameObject: {fileID: 1008631263}
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: -7.66463, y: 1.654, z: -3.69152}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
@@ -2143,7 +2143,7 @@ Transform:
   m_GameObject: {fileID: 1529575437}
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: -11.58346, y: 0.49, z: -7.27849}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
@@ -2178,6 +2178,7 @@ MonoBehaviour:
   directorRepeatPenalty: 1.08
   useDirectorGbnfGrammar: 1
   reloadInstructHotkey: 286
+  pauseLlmDuringImageGeneration: 0
 --- !u!114 &1529575442
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -2323,6 +2324,7 @@ MonoBehaviour:
   imageWidth: 512
   imageHeight: 512
   steps: 6
+  overrideLegacy512WithFast256: 1
   cfgScale: 1
   processTimeoutSeconds: 180
   logCliCommand: 0
@@ -3305,6 +3307,7 @@ MonoBehaviour:
   ultraOnlyParticleObjects: []
   floorWorldSize: {x: 24, y: 14}
   wallPosZ: 8
+  overrideLegacyRoomSizeWithCompact: 1
   stretchWallToFloorWidth: 1
   spriteTiltAngle: 20
   propBoundsX: {x: -10, y: 10}
@@ -3317,6 +3320,8 @@ MonoBehaviour:
   payloadMode: 1
   generatedImageSize: 512
   inferenceSteps: 6
+  overrideLegacy512WithFast256: 1
+  maxGeneratedImagesPerScene: 3
   requestTimeoutSeconds: 90
   autoQueueUnlistedMissingAssets: 1
   requestLayoutFromLlmWhenMissing: 1
