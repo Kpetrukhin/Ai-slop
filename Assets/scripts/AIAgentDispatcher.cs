@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -7,6 +8,9 @@ using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Serialization;
 using LLMUnity;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
 
 namespace GameAI.Core
 {
@@ -49,6 +53,47 @@ namespace GameAI.Core
         [SerializeField, Range(0.0f, 1.0f)] private float directorTopP = 0.9f;
         [SerializeField, Range(1.0f, 2.0f)] private float directorRepeatPenalty = 1.08f;
 
+        [Header("Director DSL Instructions")]
+        [Tooltip("Включает GBNF-грамматику для Director, жёстко требующую объект {\"beats\": [...]}.")]
+        [SerializeField] private bool useDirectorGbnfGrammar = true;
+        [Tooltip("Горячая клавиша в Unity Editor для перезагрузки Assets/StreamingAssets/instruct.json.")]
+        [SerializeField] private KeyCode reloadInstructHotkey = KeyCode.F5;
+
+        // Имя внешнего справочника синтаксиса DSL-режиссуры в StreamingAssets
+        private const string InstructFileName = "instruct.json";
+
+        // GBNF-грамматика жёстко фиксирует корневой объект {"beats": [...]},
+        // исключая сырые массивы [], [0] и текстовые списки у Qwen3-4B-Instruct.
+        private const string DirectorBeatsGbnf = @"
+root ::= ""{"" ws
+  ""\""beats\"":"" ws beatlist ws
+""}""
+
+beatlist ::= ""["" ws beatdir ("","" ws beatdir)* ws ""]""
+
+beatdir ::= ""{"" ws
+  ""\""beatIndex\"":"" ws integer "","" ws
+  ""\""headTilt\"":"" ws number "","" ws
+  ""\""bodyLean\"":"" ws number "","" ws
+  ""\""shakeIntensity\"":"" ws number "","" ws
+  ""\""handPose\"":"" ws handposeenum "","" ws
+  ""\""cameraZoom\"":"" ws number "","" ws
+  ""\""artTags\"":"" ws taglist ws
+""}""
+
+handposeenum ::= ""\""idle\"""" | ""\""defensive\"""" | ""\""crossed\"""" | ""\""reaching\"""" | ""\""facepalm\"""" | ""\""point_camera\"""" | ""\""hold_sign\""""
+taglist ::= ""["" ws string "","" ws string "","" ws string ws ""]""
+string ::= ""\"""" ([^""\\\x7F\x00-\x1F] | ""\\"" ([""\\/bfnrt] | ""u"" [0-9a-fA-F]{4}))* ""\""""
+integer ::= [0-9]+
+number ::= ""-""? ([0-9] | [1-9] [0-9]*) (""."" [0-9]+)?
+ws ::= [ \t\n\r]*";
+
+        [Serializable]
+        private class DirectorBeatsEnvelope
+        {
+            public List<DirectorBeatCommand> beats = new List<DirectorBeatCommand>();
+        }
+
         // События-хуки для ИИ №3 (Художник): блокируют текстовую очередь на время генерации картинок
         public event Action<string[]> OnBeforeImageGeneration;
         public event Action OnAfterImageGeneration;
@@ -61,6 +106,8 @@ namespace GameAI.Core
         private int _syncPrimitivesDisposed;
         private volatile bool _isDisposed;
         private bool _isGeneratingImages => _imageGenActiveCount > 0;
+        private string _directorInstructFilePath;
+        private string _directorInstructText;
 
         private void Awake()
         {
@@ -72,10 +119,110 @@ namespace GameAI.Core
             Instance = this;
             DontDestroyOnLoad(gameObject);
 
+            // Загружаем актуальный справочник DSL из Assets/StreamingAssets/instruct.json при старте
+            LoadDirectorInstructFile(logStatus: true);
             ApplySamplingOverrides(writerAgent, writerTemperature, writerTopP, writerRepeatPenalty);
             ApplySamplingOverrides(directorAgent, directorTemperature, directorTopP, directorRepeatPenalty);
             AIDebugLogger.EnsureInstance();
         }
+
+#if UNITY_EDITOR
+        private void Update()
+        {
+            // Горячая перезагрузка instruct.json в Play Mode без перезапуска сцены
+            if (WasReloadHotkeyPressedThisFrame())
+            {
+                ReloadDirectorInstructFromDisk();
+            }
+        }
+#endif
+
+        [ContextMenu("Reload instruct.json")]
+        public void ReloadDirectorInstructFromDisk()
+        {
+            LoadDirectorInstructFile(logStatus: true);
+        }
+
+        private void LoadDirectorInstructFile(bool logStatus)
+        {
+            // Читаем правила режиссуры и DSL-схему с диска
+            _directorInstructFilePath = Path.Combine(Application.streamingAssetsPath, InstructFileName);
+
+            try
+            {
+                if (File.Exists(_directorInstructFilePath))
+                {
+                    string content = File.ReadAllText(_directorInstructFilePath, Encoding.UTF8);
+                    if (!string.IsNullOrWhiteSpace(content))
+                    {
+                        _directorInstructText = content.Trim();
+                        if (logStatus)
+                        {
+                            Debug.Log($"[AIAgentDispatcher] Загружен справочник Director ({_directorInstructText.Length} симв.) из {_directorInstructFilePath}");
+                        }
+                        return;
+                    }
+
+                    Debug.LogWarning($"[AIAgentDispatcher] Файл {_directorInstructFilePath} пуст. Использую встроенный fallback-промт Director.");
+                }
+                else
+                {
+                    Debug.LogWarning($"[AIAgentDispatcher] Файл не найден: {_directorInstructFilePath}. Использую встроенный fallback-промт Director.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AIAgentDispatcher] Ошибка чтения {_directorInstructFilePath}: {ex.Message}. Использую встроенный fallback-промт Director.");
+            }
+
+            _directorInstructText = BuildFallbackDirectorInstructPrompt();
+        }
+
+        private bool WasReloadHotkeyPressedThisFrame()
+        {
+#if ENABLE_INPUT_SYSTEM
+            if (Keyboard.current != null && TryMapKeyCodeToInputSystemKey(reloadInstructHotkey, out Key inputSystemKey))
+            {
+                var keyControl = Keyboard.current[inputSystemKey];
+                if (keyControl != null && keyControl.wasPressedThisFrame)
+                {
+                    return true;
+                }
+            }
+#endif
+#if ENABLE_LEGACY_INPUT_MANAGER
+            if (Input.GetKeyDown(reloadInstructHotkey))
+            {
+                return true;
+            }
+#endif
+            return false;
+        }
+
+#if ENABLE_INPUT_SYSTEM
+        private static bool TryMapKeyCodeToInputSystemKey(KeyCode keyCode, out Key key)
+        {
+            switch (keyCode)
+            {
+                case KeyCode.F1: key = Key.F1; return true;
+                case KeyCode.F2: key = Key.F2; return true;
+                case KeyCode.F3: key = Key.F3; return true;
+                case KeyCode.F4: key = Key.F4; return true;
+                case KeyCode.F5: key = Key.F5; return true;
+                case KeyCode.F6: key = Key.F6; return true;
+                case KeyCode.F7: key = Key.F7; return true;
+                case KeyCode.F8: key = Key.F8; return true;
+                case KeyCode.F9: key = Key.F9; return true;
+                case KeyCode.F10: key = Key.F10; return true;
+                case KeyCode.F11: key = Key.F11; return true;
+                case KeyCode.F12: key = Key.F12; return true;
+                case KeyCode.R: key = Key.R; return true;
+                case KeyCode.L: key = Key.L; return true;
+                default:
+                    return Enum.TryParse(keyCode.ToString(), true, out key) && key != Key.None;
+            }
+        }
+#endif
 
         private void OnDestroy()
         {
@@ -423,25 +570,18 @@ namespace GameAI.Core
             DirectorVisualResponse visualResponse = null;
             if (visualAgent != null)
             {
-                string directorSystemPrompt =
-                    "Ты — постановщик визуала и оператор 2.5D-сериала. На вход даны биты сцены с actionDescription.\n" +
-                    "Для КАЖДОГО бита верни команду в beatDirections (beatIndex = 0, 1, ...):\n" +
-                    "- headTilt: число -30..30 (наклон головы персонажа).\n" +
-                    "- bodyLean: число -25..25 (наклон корпуса вперёд/назад).\n" +
-                    "- shakeIntensity: число 0.0..1.0 (дрожание при страхе/ударе/злости, 0 если спокойно).\n" +
-                    "- handPose: idle | pointing | defensive | crossed | reaching | head_hold.\n" +
-                    "- cameraZoom: число 0.8..2.2 (1.0 = общий план, 1.4 = средний план, 1.8 = крупный план).\n" +
-                    "- artTags: 3 коротких тега на английском для генерации кадра.";
+                string directorSystemPrompt = BuildDirectorSystemPrompt();
 
                 StringBuilder directorUserPrompt = new StringBuilder(384);
-                directorUserPrompt.AppendLine("Поставь позы манекена и камеру для битов:");
+                directorUserPrompt.AppendLine($"Direct camera, pose, and 3 English artTags for {finalScene.beats.Count} scene beats.");
+                directorUserPrompt.AppendLine("Return ONLY a single JSON object matching {\"beats\": [ ... ]}. Never output [] or a plain list.");
                 for (int i = 0; i < finalScene.beats.Count; i++)
                 {
                     SceneBeat beat = finalScene.beats[i];
                     string speechMark = string.IsNullOrWhiteSpace(beat.dialogueLine)
-                        ? "без слов"
-                        : $"речь ({beat.speakerName})";
-                    directorUserPrompt.AppendLine($"[{i}] ({beat.emotion}, {speechMark}): {beat.actionDescription}");
+                        ? "silent"
+                        : $"speech by {beat.speakerName}";
+                    directorUserPrompt.AppendLine($"Beat {i} ({beat.emotion}, {speechMark}): {beat.actionDescription}");
                 }
 
                 if (logConstructedPrompts)
@@ -449,22 +589,83 @@ namespace GameAI.Core
                     Debug.Log($"[AIAgentDispatcher] Director SystemPrompt:\n{directorSystemPrompt}\n\nUserPrompt:\n{directorUserPrompt}");
                 }
 
+                bool directorUsesGbnf = useDirectorGbnfGrammar || useGbnfGrammar;
                 string rawDirectorJson = await EnqueueLLMRequestAsync(
                     visualAgent,
                     "Director",
                     directorSystemPrompt,
                     directorUserPrompt.ToString(),
-                    AIGrammars.DirectorVisualGbnf,
+                    DirectorBeatsGbnf,
                     directorTemperature,
                     directorTopP,
-                    directorRepeatPenalty
+                    directorRepeatPenalty,
+                    CancellationToken.None,
+                    directorUsesGbnf
                 );
 
-                visualResponse = ParseJsonSafe<DirectorVisualResponse>(rawDirectorJson);
+                visualResponse = ParseDirectorVisualResponse(rawDirectorJson, out bool isValidBeatsObject);
+
+                // Если модель всё же выдала сырой список [] / [0] или невалидный объект (например при отключённой GBNF), повторяем с принудительной GBNF-грамматикой
+                if (!isValidBeatsObject && !string.IsNullOrWhiteSpace(rawDirectorJson))
+                {
+                    Debug.LogWarning($"[AIAgentDispatcher] Director вернул невалидный формат вместо {{\"beats\": [...]}}. Повторяю запрос с принудительной GBNF-грамматикой.\nСырой ответ: {rawDirectorJson}");
+
+                    string retryDirectorUserPrompt =
+                        $"{directorUserPrompt}\n" +
+                        "CRITICAL: Your previous output was invalid. Output ONLY {\"beats\": [ { \"beatIndex\": 0, ... } ]}.";
+
+                    string retryRawDirectorJson = await EnqueueLLMRequestAsync(
+                        visualAgent,
+                        "Director (Retry)",
+                        directorSystemPrompt,
+                        retryDirectorUserPrompt,
+                        DirectorBeatsGbnf,
+                        Mathf.Min(directorTemperature, 0.2f),
+                        directorTopP,
+                        directorRepeatPenalty,
+                        CancellationToken.None,
+                        true
+                    );
+
+                    DirectorVisualResponse retryVisual = ParseDirectorVisualResponse(retryRawDirectorJson, out bool retryValid);
+                    if (retryValid)
+                    {
+                        visualResponse = retryVisual;
+                    }
+                }
             }
 
             ApplyDirectorCommandsToBeats(finalScene.beats, visualResponse);
             return finalScene;
+        }
+
+        private string BuildDirectorSystemPrompt()
+        {
+            if (string.IsNullOrWhiteSpace(_directorInstructText))
+            {
+                LoadDirectorInstructFile(logStatus: false);
+            }
+
+            return !string.IsNullOrWhiteSpace(_directorInstructText)
+                ? _directorInstructText
+                : BuildFallbackDirectorInstructPrompt();
+        }
+
+        private static string BuildFallbackDirectorInstructPrompt()
+        {
+            return
+                "{\n" +
+                "  \"role\": \"Visual Director for a 2.5D interactive thriller. Return ONLY a JSON object {\\\"beats\\\": [...]}.\",\n" +
+                "  \"requiredRoot\": \"{\\\"beats\\\": [{\\\"beatIndex\\\":0,\\\"headTilt\\\":0.0,\\\"bodyLean\\\":0.0,\\\"shakeIntensity\\\":0.0,\\\"handPose\\\":\\\"idle\\\",\\\"cameraZoom\\\":1.0,\\\"artTags\\\":[\\\"tag1\\\",\\\"tag2\\\",\\\"tag3\\\"]}]}\",\n" +
+                "  \"ranges\": {\n" +
+                "    \"headTilt\": \"-30..30\",\n" +
+                "    \"bodyLean\": \"-20..20\",\n" +
+                "    \"shakeIntensity\": \"0.0..1.0\",\n" +
+                "    \"handPose\": [\"idle\", \"defensive\", \"crossed\", \"reaching\", \"facepalm\", \"point_camera\", \"hold_sign\"],\n" +
+                "    \"cameraZoom\": \"0.8..2.0\",\n" +
+                "    \"artTags\": \"exactly 3 short English tags\"\n" +
+                "  }\n" +
+                "}";
         }
 
         private static void ApplyDirectorCommandsToBeats(List<SceneBeat> beats, DirectorVisualResponse visualResponse)
@@ -496,13 +697,11 @@ namespace GameAI.Core
                 if (byIndex.TryGetValue(i, out DirectorBeatCommand cmd) && cmd != null)
                 {
                     beat.headTilt = Mathf.Clamp(cmd.headTilt, -30f, 30f);
-                    beat.bodyLean = Mathf.Clamp(cmd.bodyLean, -25f, 25f);
+                    beat.bodyLean = Mathf.Clamp(cmd.bodyLean, -20f, 20f);
                     beat.shakeIntensity = Mathf.Clamp01(cmd.shakeIntensity);
                     beat.handPose = NormalizeHandPose(cmd.handPose);
-                    beat.cameraZoom = cmd.cameraZoom > 0.1f ? Mathf.Clamp(cmd.cameraZoom, 0.8f, 2.2f) : 1.25f;
-                    beat.artTags = (cmd.artTags != null && cmd.artTags.Length > 0)
-                        ? cmd.artTags
-                        : BuildFallbackArtTags(beat);
+                    beat.cameraZoom = cmd.cameraZoom > 0.1f ? Mathf.Clamp(cmd.cameraZoom, 0.8f, 2.0f) : 1.25f;
+                    beat.artTags = NormalizeArtTags(cmd.artTags, beat);
                 }
                 else
                 {
@@ -522,7 +721,7 @@ namespace GameAI.Core
                     beat.headTilt = -8f;
                     beat.bodyLean = 12f;
                     beat.shakeIntensity = 0.35f;
-                    beat.handPose = "pointing";
+                    beat.handPose = "point_camera";
                     beat.cameraZoom = hasSpeech ? 1.6f : 1.35f;
                     break;
                 case "scared":
@@ -536,7 +735,7 @@ namespace GameAI.Core
                     beat.headTilt = -14f;
                     beat.bodyLean = -6f;
                     beat.shakeIntensity = 0.1f;
-                    beat.handPose = "head_hold";
+                    beat.handPose = "facepalm";
                     beat.cameraZoom = hasSpeech ? 1.55f : 1.15f;
                     break;
                 case "happy":
@@ -565,13 +764,51 @@ namespace GameAI.Core
             return rawPose.Trim().ToLowerInvariant() switch
             {
                 "idle" => "idle",
-                "pointing" => "pointing",
                 "defensive" => "defensive",
                 "crossed" => "crossed",
                 "reaching" => "reaching",
-                "head_hold" => "head_hold",
+                "facepalm" => "facepalm",
+                "point_camera" => "point_camera",
+                "hold_sign" => "hold_sign",
+                // Алиасы обратной совместимости
+                "pointing" => "point_camera",
+                "head_hold" => "facepalm",
                 _ => "idle"
             };
+        }
+
+        private static string[] NormalizeArtTags(string[] rawTags, SceneBeat beat)
+        {
+            List<string> cleaned = new List<string>(3);
+            if (rawTags != null)
+            {
+                for (int i = 0; i < rawTags.Length && cleaned.Count < 3; i++)
+                {
+                    string tag = rawTags[i]?.Trim();
+                    if (!string.IsNullOrEmpty(tag))
+                    {
+                        cleaned.Add(tag);
+                    }
+                }
+            }
+
+            if (cleaned.Count < 3)
+            {
+                string[] fallback = BuildFallbackArtTags(beat);
+                for (int i = 0; i < fallback.Length && cleaned.Count < 3; i++)
+                {
+                    if (!cleaned.Contains(fallback[i]))
+                    {
+                        cleaned.Add(fallback[i]);
+                    }
+                }
+                while (cleaned.Count < 3)
+                {
+                    cleaned.Add("thriller scene");
+                }
+            }
+
+            return cleaned.ToArray();
         }
 
         private static string[] BuildFallbackArtTags(SceneBeat beat)
@@ -723,7 +960,8 @@ namespace GameAI.Core
             float targetTemp,
             float targetTopP,
             float targetRepeatPenalty,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool? overrideUseGbnf = null)
         {
             Interlocked.Increment(ref _activeRequestCount);
             bool lockAcquired = false;
@@ -780,8 +1018,9 @@ namespace GameAI.Core
 
                     // Не накапливаем внутреннюю историю LLMAgent между независимыми вызовами:
                     // каждый вызов (Writer, Director, RealityJudge, Lookahead) получает чистый старт.
+                    bool applyGrammar = overrideUseGbnf ?? useGbnfGrammar;
                     targetAgent.systemPrompt = systemPrompt;
-                    targetAgent.grammar = useGbnfGrammar ? gbnfGrammar : string.Empty;
+                    targetAgent.grammar = (applyGrammar && !string.IsNullOrEmpty(gbnfGrammar)) ? gbnfGrammar : string.Empty;
                     ApplySamplingOverrides(targetAgent, targetTemp, targetTopP, targetRepeatPenalty);
 
                     await targetAgent.ClearHistory();
@@ -977,6 +1216,53 @@ namespace GameAI.Core
 
         #region Надежный парсер JSON
 
+        private DirectorVisualResponse ParseDirectorVisualResponse(string rawOutput, out bool isValidBeatsObject)
+        {
+            isValidBeatsObject = false;
+            if (string.IsNullOrWhiteSpace(rawOutput))
+            {
+                return null;
+            }
+
+            string stripped = StripThinkAndCodeFences(rawOutput);
+            if (string.IsNullOrWhiteSpace(stripped) || stripped.TrimStart().StartsWith("["))
+            {
+                // Жёстко отсекаем сырые списки [] / [0] / [{...}] без корневого объекта {"beats": ...}
+                return null;
+            }
+
+            string cleanedJson = CleanMarkdownJson(rawOutput);
+            if (string.IsNullOrWhiteSpace(cleanedJson))
+            {
+                Debug.LogWarning($"[AIAgentDispatcher] Director: в ответе модели не найден валидный JSON-объект {{\"beats\": [...]}}.\nСырой ответ: {rawOutput}");
+                return null;
+            }
+
+            try
+            {
+                DirectorBeatsEnvelope envelope = JsonUtility.FromJson<DirectorBeatsEnvelope>(cleanedJson);
+                if (envelope != null && envelope.beats != null && envelope.beats.Count > 0)
+                {
+                    isValidBeatsObject = true;
+                    return new DirectorVisualResponse { beatDirections = envelope.beats };
+                }
+
+                // Совместимость со старым полем beatDirections, если кто-то вернул его вручную
+                DirectorVisualResponse legacy = JsonUtility.FromJson<DirectorVisualResponse>(cleanedJson);
+                if (legacy != null && legacy.beatDirections != null && legacy.beatDirections.Count > 0)
+                {
+                    isValidBeatsObject = true;
+                    return legacy;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AIAgentDispatcher] Director: ошибка парсинга JSON {{\"beats\": [...]}}: {ex.Message}\nОчищенный текст: {cleanedJson}");
+            }
+
+            return null;
+        }
+
         private T ParseJsonSafe<T>(string rawOutput) where T : new()
         {
             if (string.IsNullOrWhiteSpace(rawOutput))
@@ -1002,7 +1288,7 @@ namespace GameAI.Core
             }
         }
 
-        private string CleanMarkdownJson(string text)
+        private static string StripThinkAndCodeFences(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 
@@ -1012,7 +1298,13 @@ namespace GameAI.Core
             trimmed = Regex.Replace(trimmed, @"<think\b[^>]*>[\s\S]*$", string.Empty, RegexOptions.IgnoreCase);
 
             // 2. Убираем markdown-обёртку кода (```json ... ```)
-            trimmed = Regex.Replace(trimmed, @"```(?:json)?", string.Empty, RegexOptions.IgnoreCase).Trim();
+            return Regex.Replace(trimmed, @"```(?:json)?", string.Empty, RegexOptions.IgnoreCase).Trim();
+        }
+
+        private string CleanMarkdownJson(string text)
+        {
+            string trimmed = StripThinkAndCodeFences(text);
+            if (string.IsNullOrWhiteSpace(trimmed)) return string.Empty;
 
             // 3. Ищем первую открывающую { и соответствующую (или последнюю) закрывающую }, игнорируя [0] и текст до/после объекта
             int startIndex = trimmed.IndexOf('{');
