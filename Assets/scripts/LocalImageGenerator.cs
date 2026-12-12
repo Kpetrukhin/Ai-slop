@@ -30,9 +30,10 @@ namespace GameAI.Scene25D
         [SerializeField] private string llmNameContains = "Qwen3";
 
         [Header("Generation Settings (GTX 1650 / 4GB VRAM)")]
-        [SerializeField] private int imageWidth = 512;
-        [SerializeField] private int imageHeight = 512;
-        [SerializeField, Range(1, 20)] private int steps = 6;
+        [SerializeField] private int imageWidth = 256;
+        [SerializeField] private int imageHeight = 256;
+        [SerializeField, Range(1, 20)] private int steps = 4;
+        [SerializeField] private bool overrideLegacy512WithFast256 = true;
         [SerializeField] private float cfgScale = 1.0f;
         [SerializeField] private float processTimeoutSeconds = 180f;
         [SerializeField] private bool logCliCommand = false;
@@ -49,6 +50,27 @@ namespace GameAI.Scene25D
         private int _activeGenerationCount;
         private int _syncPrimitivesDisposed;
         private volatile bool _isDisposed;
+
+        private void Awake()
+        {
+            ApplyLegacyFastSettingsIfNeeded();
+        }
+
+        private void ApplyLegacyFastSettingsIfNeeded()
+        {
+            if (!overrideLegacy512WithFast256) return;
+
+            if (imageWidth == 512 && imageHeight == 512)
+            {
+                imageWidth = 256;
+                imageHeight = 256;
+            }
+
+            if (steps == 6)
+            {
+                steps = 4;
+            }
+        }
 
         private void OnDestroy()
         {
@@ -123,6 +145,8 @@ namespace GameAI.Scene25D
                 Debug.LogWarning("[LocalImageGenerator] Получен пустой промпт для генерации.");
                 return null;
             }
+
+            ApplyLegacyFastSettingsIfNeeded();
 
             // Все обращения к Application.* выполняем строго в главном потоке Unity
             DirectoryInfo projectRoot = Directory.GetParent(Application.dataPath);

@@ -19,6 +19,7 @@ namespace GameAI.Scene25D
         public float posX;
         public float posZ;
         public float scaleMultiplier = 1f;
+        public string placeholderColor;
     }
 
     [Serializable]
@@ -29,13 +30,16 @@ namespace GameAI.Scene25D
         public string imagePrompt;
         public List<string> tags = new List<string>();
         public float defaultScale;
+        public string placeholderColor;
     }
 
     [Serializable]
     public class SceneLayoutResponse
     {
         public string floorId;
+        public string floorPlaceholderColor;
         public string wallId;
+        public string wallPlaceholderColor;
         public List<PropPlacementData> props = new List<PropPlacementData>();
         public List<MissingAssetRequest> missingAssetsToGenerate = new List<MissingAssetRequest>();
     }
@@ -67,7 +71,9 @@ namespace GameAI.Scene25D
             public const string SceneLayoutGbnf = @"
 root ::= ""{"" ws
   ""\""floorId\"":"" ws string "","" ws
+  ""\""floorPlaceholderColor\"":"" ws hexcolor "","" ws
   ""\""wallId\"":"" ws string "","" ws
+  ""\""wallPlaceholderColor\"":"" ws hexcolor "","" ws
   ""\""props\"":"" ws proplist "","" ws
   ""\""missingAssetsToGenerate\"":"" ws missinglist ws
 ""}""
@@ -77,7 +83,8 @@ propobj ::= ""{"" ws
   ""\""assetId\"":"" ws string "","" ws
   ""\""posX\"":"" ws number "","" ws
   ""\""posZ\"":"" ws number "","" ws
-  ""\""scaleMultiplier\"":"" ws number ws
+  ""\""scaleMultiplier\"":"" ws number "","" ws
+  ""\""placeholderColor\"":"" ws hexcolor ws
 ""}""
 
 missinglist ::= ""["" ws (missingobj ("","" ws missingobj)*)? ws ""]""
@@ -85,10 +92,12 @@ missingobj ::= ""{"" ws
   ""\""assetId\"":"" ws string "","" ws
   ""\""category\"":"" ws catenum "","" ws
   ""\""imagePrompt\"":"" ws string "","" ws
-  ""\""tags\"":"" ws stringlist ws
+  ""\""tags\"":"" ws stringlist "","" ws
+  ""\""placeholderColor\"":"" ws hexcolor ws
 ""}""
 
 catenum ::= ""\""floor\"""" | ""\""wall\"""" | ""\""prop\""""
+hexcolor ::= ""\""#"" [0-9a-fA-F]{6} ""\""""
 stringlist ::= ""["" ws (string ("","" ws string)*)? ws ""]""
 string ::= ""\"""" ([^""\\\x7F\x00-\x1F] | ""\\"" ([""\\/bfnrt] | ""u"" [0-9a-fA-F]{4}))* ""\""""
 number ::= ""-""? ([0-9] | [1-9] [0-9]*) (""."" [0-9]+)?
@@ -131,8 +140,10 @@ ws ::= [ \t\n\r]*";
         [SerializeField] private bool preferLocalCliGenerator = true;
         [SerializeField] private string zImageEndpoint = "http://127.0.0.1:7860/sdapi/v1/txt2img";
         [SerializeField] private ZImagePayloadMode payloadMode = ZImagePayloadMode.Automatic1111SdApi;
-        [SerializeField] private int generatedImageSize = 512;
-        [SerializeField, Range(1, 20)] private int inferenceSteps = 6;
+        [SerializeField] private int generatedImageSize = 256;
+        [SerializeField, Range(1, 20)] private int inferenceSteps = 4;
+        [SerializeField] private bool overrideLegacy512WithFast256 = true;
+        [SerializeField, Range(1, 5)] private int maxGeneratedImagesPerScene = 3;
         [SerializeField] private float requestTimeoutSeconds = 90f;
         [SerializeField] private bool autoQueueUnlistedMissingAssets = true;
         [SerializeField] private bool requestLayoutFromLlmWhenMissing = true;
@@ -155,6 +166,15 @@ ws ::= [ \t\n\r]*";
         public event Action<SceneLayoutResponse> OnSceneLayoutApplied;
         public event Action<AssetCatalogEntry> OnMissingAssetGeneratedAndSpawned;
 
+        private class PendingPropInstance
+        {
+            public PropPlacementData placement;
+            public GameObject gameObject;
+            public SpriteRenderer renderer;
+            public BoxCollider collider;
+            public bool isForegroundLayer;
+        }
+
         private MeshRenderer _floorRenderer;
         private Material _runtimeFloorMaterial;
         private SpriteRenderer _wallRenderer;
@@ -162,16 +182,20 @@ ws ::= [ \t\n\r]*";
         private ParticleSystem _ambientParticles;
         private Material _runtimeParticleMaterial;
         private Texture2D _runtimeParticleTexture;
+        private Texture2D _placeholderTexture;
+        private Sprite _placeholderSprite;
         private SceneLayoutResponse _lastAppliedLayout;
         private int _spawnedPropsThisScene;
+        private int _queuedGenerationsThisScene;
 
         private string _pendingFloorId;
         private string _pendingWallId;
-        private readonly Dictionary<string, List<PropPlacementData>> _pendingPropsByAssetId =
-            new Dictionary<string, List<PropPlacementData>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<PendingPropInstance>> _pendingPropsByAssetId =
+            new Dictionary<string, List<PendingPropInstance>>(StringComparer.OrdinalIgnoreCase);
 
         private readonly Queue<MissingAssetRequest> _generationQueue = new Queue<MissingAssetRequest>();
         private readonly HashSet<string> _queuedOrActiveAssetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private string _currentlyGeneratingAssetId;
         private bool _isProcessingQueue;
         private volatile bool _isDestroyed;
         private int _activeAsyncOperations;
@@ -185,6 +209,8 @@ ws ::= [ \t\n\r]*";
             _lifetimeCtsDisposed = 0;
             _lifetimeCts = new CancellationTokenSource();
 
+            ApplyLegacyFastSettingsIfNeeded();
+
             if (catalogManager == null)
             {
                 catalogManager = FindFirstObjectByType<AssetCatalogManager>();
@@ -197,6 +223,21 @@ ws ::= [ \t\n\r]*";
             EnsureAnchors();
             EnsureSceneHierarchy();
             ApplyGraphicsDetailEffects();
+        }
+
+        private void ApplyLegacyFastSettingsIfNeeded()
+        {
+            if (!overrideLegacy512WithFast256) return;
+
+            if (generatedImageSize == 512)
+            {
+                generatedImageSize = 256;
+            }
+
+            if (inferenceSteps == 6)
+            {
+                inferenceSteps = 4;
+            }
         }
 
         private void OnDestroy()
@@ -224,6 +265,16 @@ ws ::= [ \t\n\r]*";
             if (_runtimeParticleTexture != null)
             {
                 Destroy(_runtimeParticleTexture);
+            }
+
+            if (_placeholderSprite != null)
+            {
+                Destroy(_placeholderSprite);
+            }
+
+            if (_placeholderTexture != null)
+            {
+                Destroy(_placeholderTexture);
             }
         }
 
@@ -367,7 +418,7 @@ ws ::= [ \t\n\r]*";
             List<PropPlacementData> selectedProps = SelectPropsForDetailLevel(layout.props);
             HashSet<string> activeAssetIds = CollectRequiredAssetIds(layout.floorId, layout.wallId, selectedProps);
 
-            // 1. Индексируем явно заказанные недостающие ассеты из missingAssetsToGenerate
+            // 1. Индексируем явно заказанные недостающие ассеты из missingAssetsToGenerate (без немедленного запуска, чтобы соблюсти приоритет и лимит)
             Dictionary<string, MissingAssetRequest> missingLookup =
                 new Dictionary<string, MissingAssetRequest>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, string> reusedByTagLookup =
@@ -404,12 +455,11 @@ ws ::= [ \t\n\r]*";
                     if (!missingLookup.ContainsKey(req.assetId))
                     {
                         missingLookup[req.assetId] = req;
-                        EnqueueAssetGeneration(req);
                     }
                 }
             }
 
-            // 2. Пол (floorId)
+            // 2. Пол (floorId) — сразу ставим цветную заглушку, если текстуры ещё нет
             if (!string.IsNullOrWhiteSpace(layout.floorId))
             {
                 string floorId = layout.floorId.Trim();
@@ -423,12 +473,21 @@ ws ::= [ \t\n\r]*";
                 }
                 else
                 {
+                    missingLookup.TryGetValue(floorId, out MissingAssetRequest floorReq);
+                    Color floorColor = ResolvePlaceholderColor(
+                        layout.floorPlaceholderColor,
+                        floorReq?.placeholderColor,
+                        floorId,
+                        AssetCategory.Floor
+                    );
+                    ApplyFloorPlaceholder(floorId, floorColor);
+
                     _pendingFloorId = floorId;
-                    EnsureQueuedIfUnlisted(floorId, AssetCategory.Floor, missingLookup);
+                    TryQueueMissingAsset(floorId, AssetCategory.Floor, missingLookup);
                 }
             }
 
-            // 3. Задняя стена (wallId)
+            // 3. Задняя стена (wallId) — сразу ставим цветную заглушку, если текстуры ещё нет
             if (!string.IsNullOrWhiteSpace(layout.wallId))
             {
                 string wallId = layout.wallId.Trim();
@@ -442,12 +501,21 @@ ws ::= [ \t\n\r]*";
                 }
                 else
                 {
+                    missingLookup.TryGetValue(wallId, out MissingAssetRequest wallReq);
+                    Color wallColor = ResolvePlaceholderColor(
+                        layout.wallPlaceholderColor,
+                        wallReq?.placeholderColor,
+                        wallId,
+                        AssetCategory.Wall
+                    );
+                    ApplyWallPlaceholder(wallId, wallColor);
+
                     _pendingWallId = wallId;
-                    EnsureQueuedIfUnlisted(wallId, AssetCategory.Wall, missingLookup);
+                    TryQueueMissingAsset(wallId, AssetCategory.Wall, missingLookup);
                 }
             }
 
-            // 4. Пропсы (props) на плоскости X и Z с учётом GraphicsDetailLevel
+            // 4. Пропсы (props) на плоскости X и Z с цветными заглушками и лимитом фоновой генерации
             for (int i = 0; i < selectedProps.Count; i++)
             {
                 PropPlacementData prop = selectedProps[i];
@@ -465,18 +533,35 @@ ws ::= [ \t\n\r]*";
                         assetId = matchedPropId,
                         posX = prop.posX,
                         posZ = prop.posZ,
-                        scaleMultiplier = prop.scaleMultiplier
+                        scaleMultiplier = prop.scaleMultiplier,
+                        placeholderColor = prop.placeholderColor
                     });
                 }
                 else
                 {
-                    if (!_pendingPropsByAssetId.TryGetValue(prop.assetId, out List<PropPlacementData> list))
+                    missingLookup.TryGetValue(prop.assetId, out MissingAssetRequest propReq);
+                    Color propColor = ResolvePlaceholderColor(
+                        prop.placeholderColor,
+                        propReq?.placeholderColor,
+                        prop.assetId,
+                        AssetCategory.Prop
+                    );
+                    float propDefaultScale = propReq != null && propReq.defaultScale > 0.05f
+                        ? propReq.defaultScale
+                        : AssetCatalogManager.GetFallbackScale(AssetCategory.Prop);
+
+                    PendingPropInstance placeholder = SpawnPropPlaceholder(prop, propColor, propDefaultScale);
+                    if (placeholder != null)
                     {
-                        list = new List<PropPlacementData>();
-                        _pendingPropsByAssetId[prop.assetId] = list;
+                        if (!_pendingPropsByAssetId.TryGetValue(prop.assetId, out List<PendingPropInstance> list))
+                        {
+                            list = new List<PendingPropInstance>();
+                            _pendingPropsByAssetId[prop.assetId] = list;
+                        }
+                        list.Add(placeholder);
                     }
-                    list.Add(prop);
-                    EnsureQueuedIfUnlisted(prop.assetId, AssetCategory.Prop, missingLookup);
+
+                    TryQueueMissingAsset(prop.assetId, AssetCategory.Prop, missingLookup);
                 }
             }
 
@@ -667,6 +752,24 @@ ws ::= [ \t\n\r]*";
 
         #region Спавн пола, стены и пропсов в 2.5D
 
+        private void ApplyFloorPlaceholder(string floorId, Color placeholderColor)
+        {
+            if (_floorRenderer == null) return;
+            Material mat = _floorRenderer.sharedMaterial;
+            if (mat == null) return;
+
+            mat.mainTexture = null;
+            mat.mainTextureScale = Vector2.one;
+            if (mat.HasProperty("_BaseMap"))
+            {
+                mat.SetTexture("_BaseMap", null);
+                mat.SetTextureScale("_BaseMap", Vector2.one);
+            }
+
+            SetMaterialColor(mat, placeholderColor);
+            _floorRenderer.gameObject.name = $"FloorPlaceholder_{floorId}";
+        }
+
         private void ApplyFloorAsset(string floorId)
         {
             if (_floorRenderer == null || catalogManager == null) return;
@@ -681,6 +784,7 @@ ws ::= [ \t\n\r]*";
             float tileUnit = entry.defaultScale > 0.05f ? entry.defaultScale : 3f;
             Vector2 tiling = new Vector2(floorWorldSize.x / tileUnit, floorWorldSize.y / tileUnit);
 
+            SetMaterialColor(mat, Color.white);
             mat.mainTexture = floorTex;
             mat.mainTextureScale = tiling;
 
@@ -693,6 +797,23 @@ ws ::= [ \t\n\r]*";
             _floorRenderer.gameObject.name = $"Floor_{floorId}";
         }
 
+        private void ApplyWallPlaceholder(string wallId, Color placeholderColor)
+        {
+            if (_wallRenderer == null) return;
+
+            Sprite placeholderSprite = EnsurePlaceholderSprite();
+            if (placeholderSprite == null) return;
+
+            _wallRenderer.sprite = placeholderSprite;
+            _wallRenderer.color = placeholderColor;
+            _wallRenderer.gameObject.name = $"WallPlaceholder_{wallId}";
+
+            float targetHeight = AssetCatalogManager.GetFallbackScale(AssetCategory.Wall);
+            float scaleX = stretchWallToFloorWidth ? floorWorldSize.x : targetHeight;
+            _wallRenderer.transform.localPosition = Vector3.zero;
+            _wallRenderer.transform.localScale = new Vector3(scaleX, targetHeight, 1f);
+        }
+
         private void ApplyWallAsset(string wallId)
         {
             if (_wallRenderer == null || catalogManager == null) return;
@@ -702,6 +823,7 @@ ws ::= [ \t\n\r]*";
             if (wallSprite == null) return;
 
             _wallRenderer.sprite = wallSprite;
+            _wallRenderer.color = Color.white;
             _wallRenderer.gameObject.name = $"Wall_{wallId}";
 
             float spriteHeight = wallSprite.rect.height / wallSprite.pixelsPerUnit;
@@ -716,6 +838,74 @@ ws ::= [ \t\n\r]*";
 
             _wallRenderer.transform.localPosition = Vector3.zero;
             _wallRenderer.transform.localScale = new Vector3(scaleX, scaleY, 1f);
+        }
+
+        private PendingPropInstance SpawnPropPlaceholder(
+            PropPlacementData placement,
+            Color placeholderColor,
+            float defaultScale)
+        {
+            if (placement == null) return null;
+            if (detailLevel == GraphicsDetailLevel.Minimum_3Layers)
+            {
+                int maxProps = Mathf.Clamp(minimumModeMaxProps, 0, 2);
+                if (placement.posZ < 0f || _spawnedPropsThisScene >= maxProps)
+                {
+                    return null;
+                }
+            }
+
+            Sprite placeholderSprite = EnsurePlaceholderSprite();
+            if (placeholderSprite == null) return null;
+
+            float minZ = detailLevel == GraphicsDetailLevel.Minimum_3Layers
+                ? Mathf.Max(0f, propBoundsZ.x)
+                : Mathf.Min(propBoundsZ.x, foregroundLayerBoundsZ.x);
+            float maxZ = Mathf.Max(minZ, propBoundsZ.y);
+
+            float clampedX = Mathf.Clamp(placement.posX, propBoundsX.x, propBoundsX.y);
+            float clampedZ = Mathf.Clamp(placement.posZ, minZ, maxZ);
+            bool isForegroundLayer = detailLevel == GraphicsDetailLevel.Ultra_7Layers && clampedZ < 0f;
+
+            float multiplier = placement.scaleMultiplier > 0.05f ? placement.scaleMultiplier : 1f;
+            float baseScale = defaultScale > 0.05f ? defaultScale : AssetCatalogManager.GetFallbackScale(AssetCategory.Prop);
+            float targetHeight = baseScale * multiplier;
+
+            string prefix = isForegroundLayer ? "ForegroundProp" : "Prop";
+            GameObject propGo = new GameObject($"{prefix}Placeholder_{placement.assetId}");
+            propGo.transform.SetParent(_propsRoot, false);
+            propGo.transform.localPosition = new Vector3(clampedX, 0f, clampedZ);
+            propGo.transform.localRotation = Quaternion.Euler(spriteTiltAngle, 0f, 0f);
+            propGo.transform.localScale = new Vector3(targetHeight * 0.85f, targetHeight, 1f);
+
+            SpriteRenderer sr = propGo.AddComponent<SpriteRenderer>();
+            sr.sprite = placeholderSprite;
+            sr.color = placeholderColor;
+            if (spriteMaterialOverride != null)
+            {
+                sr.sharedMaterial = spriteMaterialOverride;
+            }
+            sr.sortingOrder = Mathf.RoundToInt(-clampedZ * 100f);
+
+            BoxCollider col = null;
+            if (addBoxCollidersToProps)
+            {
+                col = propGo.AddComponent<BoxCollider>();
+                col.center = new Vector3(0f, 0.5f, 0f);
+                col.size = new Vector3(0.8f, 0.9f, 0.35f);
+                col.isTrigger = isForegroundLayer;
+            }
+
+            _spawnedPropsThisScene++;
+
+            return new PendingPropInstance
+            {
+                placement = placement,
+                gameObject = propGo,
+                renderer = sr,
+                collider = col,
+                isForegroundLayer = isForegroundLayer
+            };
         }
 
         private void SpawnProp(PropPlacementData placement)
@@ -760,6 +950,7 @@ ws ::= [ \t\n\r]*";
 
             SpriteRenderer sr = propGo.AddComponent<SpriteRenderer>();
             sr.sprite = propSprite;
+            sr.color = Color.white;
             if (spriteMaterialOverride != null)
             {
                 sr.sharedMaterial = spriteMaterialOverride;
@@ -893,12 +1084,20 @@ ws ::= [ \t\n\r]*";
             return false;
         }
 
-        private void EnsureQueuedIfUnlisted(
+        private void TryQueueMissingAsset(
             string assetId,
             string category,
             Dictionary<string, MissingAssetRequest> explicitRequests)
         {
-            if (!autoQueueUnlistedMissingAssets || explicitRequests.ContainsKey(assetId)) return;
+            if (string.IsNullOrWhiteSpace(assetId)) return;
+
+            if (explicitRequests.TryGetValue(assetId, out MissingAssetRequest explicitReq))
+            {
+                EnqueueAssetGeneration(explicitReq);
+                return;
+            }
+
+            if (!autoQueueUnlistedMissingAssets) return;
 
             string readableName = assetId.Replace('_', ' ');
             MissingAssetRequest fallbackReq = new MissingAssetRequest
@@ -916,8 +1115,15 @@ ws ::= [ \t\n\r]*";
             if (req == null || string.IsNullOrWhiteSpace(req.assetId)) return;
             if (_queuedOrActiveAssetIds.Contains(req.assetId)) return;
 
+            int sceneLimit = Mathf.Clamp(maxGeneratedImagesPerScene, 1, 5);
+            if (_queuedGenerationsThisScene >= sceneLimit)
+            {
+                return;
+            }
+
             _queuedOrActiveAssetIds.Add(req.assetId);
             _generationQueue.Enqueue(req);
+            _queuedGenerationsThisScene++;
         }
 
         private async Task ProcessGenerationQueueAsync(CancellationToken token)
@@ -934,7 +1140,7 @@ ws ::= [ \t\n\r]*";
 
             _isProcessingQueue = true;
 
-            // Блокируем очередь LLM на время работы диффузионной модели, чтобы не перегрузить VRAM
+            // Уведомляем диспетчер о фоновой генерации (без блокировки диалогов при pauseLlmDuringImageGeneration=false)
             AIAgentDispatcher.Instance?.NotifyImageGenerationStarted();
 
             try
@@ -944,6 +1150,7 @@ ws ::= [ \t\n\r]*";
                     MissingAssetRequest request = _generationQueue.Dequeue();
                     if (request == null || string.IsNullOrWhiteSpace(request.assetId)) continue;
 
+                    _currentlyGeneratingAssetId = request.assetId;
                     try
                     {
                         string category = AssetCategory.Normalize(request.category);
@@ -1053,6 +1260,7 @@ ws ::= [ \t\n\r]*";
                     }
                     finally
                     {
+                        _currentlyGeneratingAssetId = null;
                         _queuedOrActiveAssetIds.Remove(request.assetId);
                     }
                 }
@@ -1061,6 +1269,11 @@ ws ::= [ \t\n\r]*";
             {
                 _isProcessingQueue = false;
                 AIAgentDispatcher.Instance?.NotifyImageGenerationFinished();
+
+                if (!_isDestroyed && _generationQueue.Count > 0 && !token.IsCancellationRequested)
+                {
+                    _ = ProcessGenerationQueueAsync(token);
+                }
 
                 if (Interlocked.Decrement(ref _activeAsyncOperations) == 0 && _isDestroyed)
                 {
@@ -1083,13 +1296,42 @@ ws ::= [ \t\n\r]*";
                 ApplyWallAsset(resolvedAssetId);
             }
 
-            if (_pendingPropsByAssetId.TryGetValue(requestedAssetId, out List<PropPlacementData> pendingList))
+            if (_pendingPropsByAssetId.TryGetValue(requestedAssetId, out List<PendingPropInstance> pendingList))
             {
                 _pendingPropsByAssetId.Remove(requestedAssetId);
+                bool hasEntry = catalogManager != null && catalogManager.TryGetAsset(resolvedAssetId, out AssetCatalogEntry entry);
+                Sprite propSprite = catalogManager != null ? catalogManager.GetOrLoadSprite(resolvedAssetId) : null;
+
                 for (int i = 0; i < pendingList.Count; i++)
                 {
-                    pendingList[i].assetId = resolvedAssetId;
-                    SpawnProp(pendingList[i]);
+                    PendingPropInstance pending = pendingList[i];
+                    if (pending == null || pending.placement == null) continue;
+
+                    if (pending.gameObject != null && pending.renderer != null && propSprite != null && hasEntry)
+                    {
+                        float multiplier = pending.placement.scaleMultiplier > 0.05f ? pending.placement.scaleMultiplier : 1f;
+                        float targetHeight = (entry.defaultScale > 0.05f ? entry.defaultScale : 1.5f) * multiplier;
+                        float spriteHeightUnits = propSprite.rect.height / propSprite.pixelsPerUnit;
+                        float spriteWidthUnits = propSprite.rect.width / propSprite.pixelsPerUnit;
+                        float uniformScale = spriteHeightUnits > 0.001f ? targetHeight / spriteHeightUnits : 1f;
+
+                        pending.renderer.sprite = propSprite;
+                        pending.renderer.color = Color.white;
+                        pending.gameObject.transform.localScale = new Vector3(uniformScale, uniformScale, 1f);
+                        string prefix = pending.isForegroundLayer ? "ForegroundProp" : "Prop";
+                        pending.gameObject.name = $"{prefix}_{resolvedAssetId}";
+
+                        if (pending.collider != null)
+                        {
+                            pending.collider.center = new Vector3(0f, spriteHeightUnits * 0.5f, 0f);
+                            pending.collider.size = new Vector3(spriteWidthUnits * 0.8f, spriteHeightUnits * 0.9f, 0.35f);
+                        }
+                    }
+                    else if (pending.gameObject == null)
+                    {
+                        pending.placement.assetId = resolvedAssetId;
+                        SpawnProp(pending.placement);
+                    }
                 }
             }
         }
@@ -1457,12 +1699,128 @@ ws ::= [ \t\n\r]*";
             return tex;
         }
 
+        private Sprite EnsurePlaceholderSprite()
+        {
+            if (_placeholderSprite != null) return _placeholderSprite;
+
+            if (_placeholderTexture == null)
+            {
+                _placeholderTexture = new Texture2D(4, 4, TextureFormat.RGBA32, mipChain: false)
+                {
+                    name = "PlaceholderWhiteTex",
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+
+                Color32[] pixels = new Color32[16];
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    pixels[i] = new Color32(255, 255, 255, 255);
+                }
+                _placeholderTexture.SetPixels32(pixels);
+                _placeholderTexture.Apply();
+            }
+
+            _placeholderSprite = Sprite.Create(
+                _placeholderTexture,
+                new Rect(0f, 0f, _placeholderTexture.width, _placeholderTexture.height),
+                new Vector2(0.5f, 0f),
+                _placeholderTexture.width,
+                0,
+                SpriteMeshType.FullRect
+            );
+            _placeholderSprite.name = "PlaceholderSprite1x1";
+            return _placeholderSprite;
+        }
+
+        private static void SetMaterialColor(Material mat, Color color)
+        {
+            if (mat == null) return;
+            mat.color = color;
+            if (mat.HasProperty("_BaseColor"))
+            {
+                mat.SetColor("_BaseColor", color);
+            }
+            if (mat.HasProperty("_Color"))
+            {
+                mat.SetColor("_Color", color);
+            }
+        }
+
+        private static Color ResolvePlaceholderColor(
+            string primaryHex,
+            string secondaryHex,
+            string assetId,
+            string category)
+        {
+            if (TryParseHexColor(primaryHex, out Color parsed)) return parsed;
+            if (TryParseHexColor(secondaryHex, out parsed)) return parsed;
+
+            string id = (assetId ?? string.Empty).ToLowerInvariant();
+            if (id.Contains("grass") || id.Contains("lawn") || id.Contains("moss") || id.Contains("forest") || id.Contains("bush") || id.Contains("tree"))
+            {
+                return new Color(0.137f, 0.231f, 0.133f, 1f); // #233B22
+            }
+            if (id.Contains("road") || id.Contains("asphalt") || id.Contains("street") || id.Contains("concrete") || id.Contains("pavement") || id.Contains("stone"))
+            {
+                return new Color(0.165f, 0.176f, 0.204f, 1f); // #2A2D34
+            }
+            if (id.Contains("wood") || id.Contains("plank") || id.Contains("cabin") || id.Contains("table") || id.Contains("door") || id.Contains("chair") || id.Contains("barrel"))
+            {
+                return new Color(0.231f, 0.157f, 0.118f, 1f); // #3B281E
+            }
+            if (id.Contains("water") || id.Contains("river") || id.Contains("lake") || id.Contains("rain") || id.Contains("night") || id.Contains("sky"))
+            {
+                return new Color(0.118f, 0.208f, 0.282f, 1f); // #1E3548
+            }
+            if (id.Contains("brick") || id.Contains("rust") || id.Contains("blood"))
+            {
+                return new Color(0.322f, 0.169f, 0.141f, 1f); // #522B24
+            }
+
+            return AssetCategory.Normalize(category) switch
+            {
+                AssetCategory.Floor => new Color(0.18f, 0.19f, 0.22f, 1f),
+                AssetCategory.Wall => new Color(0.23f, 0.16f, 0.12f, 1f),
+                _ => new Color(0.29f, 0.26f, 0.23f, 1f)
+            };
+        }
+
+        private static bool TryParseHexColor(string rawHex, out Color color)
+        {
+            color = Color.white;
+            if (string.IsNullOrWhiteSpace(rawHex)) return false;
+
+            string trimmed = rawHex.Trim();
+            if (!trimmed.StartsWith("#", StringComparison.Ordinal))
+            {
+                if (trimmed.Length == 6 || trimmed.Length == 8)
+                {
+                    trimmed = "#" + trimmed;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            return ColorUtility.TryParseHtmlString(trimmed, out color);
+        }
+
         private void ClearDynamicPropsAndPending()
         {
             _pendingFloorId = null;
             _pendingWallId = null;
             _pendingPropsByAssetId.Clear();
             _spawnedPropsThisScene = 0;
+            _queuedGenerationsThisScene = 0;
+
+            _generationQueue.Clear();
+            _queuedOrActiveAssetIds.Clear();
+            if (!string.IsNullOrEmpty(_currentlyGeneratingAssetId))
+            {
+                _queuedOrActiveAssetIds.Add(_currentlyGeneratingAssetId);
+            }
 
             if (_propsRoot == null) return;
             for (int i = _propsRoot.childCount - 1; i >= 0; i--)

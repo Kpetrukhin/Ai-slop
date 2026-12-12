@@ -59,6 +59,10 @@ namespace GameAI.Core
         [Tooltip("Горячая клавиша в Unity Editor для перезагрузки Assets/StreamingAssets/instruct.json.")]
         [SerializeField] private KeyCode reloadInstructHotkey = KeyCode.F5;
 
+        [Header("Background Image Generation")]
+        [Tooltip("Если выключено (по умолчанию), фоновая генерация картинок sd-cli.exe не замораживает диалоги и запросы к LLM.")]
+        [SerializeField] private bool pauseLlmDuringImageGeneration = false;
+
         // Имя внешнего справочника синтаксиса DSL-режиссуры в StreamingAssets
         private const string InstructFileName = "instruct.json";
 
@@ -106,6 +110,7 @@ ws ::= [ \t\n\r]*";
         private int _syncPrimitivesDisposed;
         private volatile bool _isDisposed;
         private bool _isGeneratingImages => _imageGenActiveCount > 0;
+        public bool IsGeneratingImages => _imageGenActiveCount > 0;
         private string _directorInstructFilePath;
         private string _directorInstructText;
 
@@ -474,9 +479,11 @@ ws ::= [ \t\n\r]*";
             string systemPrompt =
                 "Ты — архитектор 2.5D-сцены. По описанию текущей сцены и списку доступных ассетов верни ТОЛЬКО валидный JSON:\n" +
                 "- floorId: строковый ID текстуры пола (желательно из [AVAILABLE_ASSETS] floor, или новый snake_case ID).\n" +
+                "- floorPlaceholderColor: HEX-цвет пола по смыслу (например \"#233B22\" для травы, \"#2A2D34\" для дороги, \"#3B281E\" для деревянного пола).\n" +
                 "- wallId: строковый ID задней стены (желательно из [AVAILABLE_ASSETS] wall, или новый snake_case ID).\n" +
-                "- props: массив 2–4 объектов {\"assetId\": \"...\", \"posX\": число, \"posZ\": число, \"scaleMultiplier\": 1.0} строго в границах [SCENE_BOUNDS].\n" +
-                "- missingAssetsToGenerate: ТОЛЬКО для тех assetId, которых НЕТ в [AVAILABLE_ASSETS], добавь {\"assetId\": \"...\", \"category\": \"floor\"|\"wall\"|\"prop\", \"imagePrompt\": \"короткое описание на английском\", \"tags\": [\"tag1\", \"tag2\"]}.";
+                "- wallPlaceholderColor: HEX-цвет стены по смыслу (например \"#3B281E\" для деревянной стены, \"#464B53\" для бетона).\n" +
+                "- props: массив 2–4 объектов {\"assetId\": \"...\", \"posX\": число, \"posZ\": число, \"scaleMultiplier\": 1.0, \"placeholderColor\": \"#HEX\"} строго в границах [SCENE_BOUNDS], где placeholderColor — осмысленный HEX-цвет пропса.\n" +
+                "- missingAssetsToGenerate: ТОЛЬКО для тех assetId, которых НЕТ в [AVAILABLE_ASSETS] (максимум 2–3 ключевых ассета на сцену), добавь {\"assetId\": \"...\", \"category\": \"floor\"|\"wall\"|\"prop\", \"imagePrompt\": \"короткое описание на английском\", \"tags\": [\"tag1\", \"tag2\"], \"placeholderColor\": \"#HEX\"}.";
 
             string userPrompt =
                 $"{(string.IsNullOrWhiteSpace(availableAssetsContext) ? "[AVAILABLE_ASSETS]: (empty)" : availableAssetsContext.Trim())}\n\n" +
@@ -487,6 +494,7 @@ ws ::= [ \t\n\r]*";
                 Debug.Log($"[AIAgentDispatcher] Layout SystemPrompt:\n{systemPrompt}\n\nUserPrompt:\n{userPrompt}");
             }
 
+            bool layoutUsesGbnf = useDirectorGbnfGrammar || useGbnfGrammar;
             return await EnqueueLLMRequestAsync(
                 layoutAgent,
                 "SceneLayout",
@@ -496,7 +504,8 @@ ws ::= [ \t\n\r]*";
                 directorTemperature,
                 directorTopP,
                 directorRepeatPenalty,
-                cancellationToken
+                cancellationToken,
+                layoutUsesGbnf
             );
         }
 
@@ -1003,11 +1012,14 @@ ws ::= [ \t\n\r]*";
                     }
 
                     TaskCompletionSource<bool> pauseTcs = _imageGenPauseTcs;
-                    if (_isGeneratingImages && pauseTcs != null)
+                    if (pauseLlmDuringImageGeneration && _isGeneratingImages && pauseTcs != null)
                     {
-                        using (linkedCts.Token.Register(() => pauseTcs.TrySetCanceled()))
+                        TaskCompletionSource<bool> cancelWaiter =
+                            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        using (linkedCts.Token.Register(() => cancelWaiter.TrySetCanceled()))
                         {
-                            await pauseTcs.Task;
+                            Task completed = await Task.WhenAny(pauseTcs.Task, cancelWaiter.Task);
+                            await completed;
                         }
                     }
 
