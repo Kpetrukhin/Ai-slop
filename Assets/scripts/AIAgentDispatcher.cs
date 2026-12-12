@@ -74,6 +74,7 @@ namespace GameAI.Core
 
             ApplySamplingOverrides(writerAgent, writerTemperature, writerTopP, writerRepeatPenalty);
             ApplySamplingOverrides(directorAgent, directorTemperature, directorTopP, directorRepeatPenalty);
+            AIDebugLogger.EnsureInstance();
         }
 
         private void OnDestroy()
@@ -169,6 +170,7 @@ namespace GameAI.Core
 
             string rawWriterJson = await EnqueueLLMRequestAsync(
                 writerAgent,
+                "Writer",
                 writerSystemPrompt,
                 writerUserPrompt,
                 AIGrammars.WriterGbnf,
@@ -190,6 +192,7 @@ namespace GameAI.Core
                 float boostedPenalty = Mathf.Clamp(writerRepeatPenalty + 0.12f, 1.2f, 1.45f);
                 string retryJson = await EnqueueLLMRequestAsync(
                     writerAgent,
+                    "Writer (Retry)",
                     writerSystemPrompt,
                     retryPrompt,
                     AIGrammars.WriterGbnf,
@@ -252,6 +255,7 @@ namespace GameAI.Core
 
             string rawJson = await EnqueueLLMRequestAsync(
                 writerAgent,
+                "NPCDialogue",
                 systemPrompt,
                 userPrompt,
                 AIGrammars.WriterGbnf,
@@ -294,6 +298,7 @@ namespace GameAI.Core
             LLMAgent judgeAgent = writerAgent != null ? writerAgent : directorAgent;
             string rawJson = await EnqueueLLMRequestAsync(
                 judgeAgent,
+                "RealityJudge",
                 systemPrompt,
                 userPrompt,
                 AIGrammars.RealityCheckGbnf,
@@ -337,6 +342,7 @@ namespace GameAI.Core
 
             return await EnqueueLLMRequestAsync(
                 layoutAgent,
+                "SceneLayout",
                 systemPrompt,
                 userPrompt,
                 sceneLayoutGbnf,
@@ -445,6 +451,7 @@ namespace GameAI.Core
 
                 string rawDirectorJson = await EnqueueLLMRequestAsync(
                     visualAgent,
+                    "Director",
                     directorSystemPrompt,
                     directorUserPrompt.ToString(),
                     AIGrammars.DirectorVisualGbnf,
@@ -709,6 +716,7 @@ namespace GameAI.Core
 
         private async Task<string> EnqueueLLMRequestAsync(
             LLMAgent targetAgent,
+            string agentRole,
             string systemPrompt,
             string userMessage,
             string gbnfGrammar,
@@ -719,6 +727,9 @@ namespace GameAI.Core
         {
             Interlocked.Increment(ref _activeRequestCount);
             bool lockAcquired = false;
+            AIDebugLogger debugLogger = null;
+            int debugRequestId = -1;
+            System.Diagnostics.Stopwatch stopwatch = null;
 
             try
             {
@@ -767,17 +778,37 @@ namespace GameAI.Core
                         return string.Empty;
                     }
 
-                    // Не накапливаем сырые JSON-ответы в истории LLMAgent — используем только внешнее сжатое окно
-                    targetAgent.chat.Clear();
+                    // Не накапливаем внутреннюю историю LLMAgent между независимыми вызовами:
+                    // каждый вызов (Writer, Director, RealityJudge, Lookahead) получает чистый старт.
                     targetAgent.systemPrompt = systemPrompt;
                     targetAgent.grammar = useGbnfGrammar ? gbnfGrammar : string.Empty;
                     ApplySamplingOverrides(targetAgent, targetTemp, targetTopP, targetRepeatPenalty);
 
-                    string result = await targetAgent.Chat(userMessage, null, null, false);
+                    await targetAgent.ClearHistory();
+
+                    if (_isDisposed || linkedCts.IsCancellationRequested || targetAgent == null)
+                    {
+                        return string.Empty;
+                    }
+
+                    debugLogger = AIDebugLogger.Instance;
+                    if (debugLogger != null)
+                    {
+                        debugRequestId = debugLogger.BeginRequest(agentRole, targetAgent.name, systemPrompt, userMessage);
+                    }
+                    stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+                    string result = await targetAgent.Chat(userMessage, null, null, addToHistory: false);
+
+                    stopwatch.Stop();
+                    if (debugLogger != null && debugRequestId > 0)
+                    {
+                        debugLogger.CompleteRequest(debugRequestId, result, stopwatch.Elapsed.TotalSeconds);
+                    }
 
                     if (logRawResponses)
                     {
-                        Debug.Log($"[AIAgentDispatcher] Raw Output ({targetAgent.name}):\n{result}");
+                        Debug.Log($"[AIAgentDispatcher] Raw Output ({agentRole} | {targetAgent.name}):\n{result}");
                     }
 
                     return result;
@@ -785,14 +816,30 @@ namespace GameAI.Core
             }
             catch (OperationCanceledException)
             {
+                if (debugLogger != null && debugRequestId > 0)
+                {
+                    double elapsed = stopwatch != null ? stopwatch.Elapsed.TotalSeconds : 0d;
+                    debugLogger.CompleteRequest(debugRequestId, string.Empty, elapsed, "OperationCanceledException");
+                }
                 return string.Empty;
             }
             catch (ObjectDisposedException)
             {
+                if (debugLogger != null && debugRequestId > 0)
+                {
+                    double elapsed = stopwatch != null ? stopwatch.Elapsed.TotalSeconds : 0d;
+                    debugLogger.CompleteRequest(debugRequestId, string.Empty, elapsed, "ObjectDisposedException");
+                }
                 return string.Empty;
             }
             catch (Exception ex)
             {
+                if (debugLogger != null && debugRequestId > 0)
+                {
+                    double elapsed = stopwatch != null ? stopwatch.Elapsed.TotalSeconds : 0d;
+                    debugLogger.CompleteRequest(debugRequestId, string.Empty, elapsed, ex.Message);
+                }
+
                 if (_isDisposed || cancellationToken.IsCancellationRequested || IsExpectedShutdownException(ex))
                 {
                     return string.Empty;
